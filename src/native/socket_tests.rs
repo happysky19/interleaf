@@ -189,8 +189,11 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
                     let mode = s.mode;
                     if mode != Mode::NoOp {
                         let seed = update["meta"]["tc"].as_str();
+                        let mut previous = usize::MAX;
                         for (index, op) in update["op"].as_array().unwrap().iter().enumerate() {
                             let p = op["p"].as_u64().unwrap() as usize;
+                            assert!(p <= previous, "later pieces must come first");
+                            previous = p;
                             if let Some(quote) = op["c"].as_str() {
                                 assert!(seed.is_none(), "comment anchors must not fabricate text changes");
                                 s.comments
@@ -199,7 +202,6 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
                             }
                             let seed = seed.expect("untracked edit submitted");
                             assert_eq!(seed.len(), 18);
-                            assert_eq!(p, 8, "non-BMP prefix must use UTF-16 offsets");
                             let mut units: Vec<_> = s.text.encode_utf16().collect();
                             if let Some(old) = op["d"].as_str() {
                                 let deleted: Vec<_> = old.encode_utf16().collect();
@@ -339,7 +341,7 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     .unwrap();
 }
 fn args(version: u64) -> Value {
-    json!({"project_id":PROJECT,"path":"main.tex","old_string":"The old model.","new_string":"The newer model.","expected_version":version,"operation_id":OP})
+    json!({"project_id":PROJECT,"path":"main.tex","old_string":"The old model.","new_string":"The newer model.","expected_version":version,"operation_id":OP,"granularity":"word"})
 }
 #[test]
 fn pending_edits_and_anchors_are_verified_without_replay() {
@@ -423,6 +425,20 @@ fn pending_edits_and_anchors_are_verified_without_replay() {
     }
 }
 #[test]
+fn suggestions_are_marked_by_word_or_sentence() {
+    for (granularity, added) in [("word", 4), ("sentence", 2)] {
+        let world = World::new(Mode::Normal);
+        let mut edit = args(95);
+        edit["new_string"] = json!("A old model!");
+        edit["granularity"] = json!(granularity);
+        assert_eq!(world.call("native_suggest_edit", edit).unwrap()["verified"], true);
+        let state = world.state.lock().unwrap();
+        assert_eq!(state.text, "α😀 A old model!\nTail");
+        assert_eq!(state.changes.len(), 1 + added);
+        assert_eq!(state.changes[0]["op"]["p"], 17);
+    }
+}
+#[test]
 fn stale_overlapping_or_untracked_requests_never_mutate() {
     let world = World::new(Mode::Normal);
     assert_eq!(
@@ -438,6 +454,9 @@ fn stale_overlapping_or_untracked_requests_never_mutate() {
     let mut loose = args(95);
     loose["strict_version"] = json!(false);
     assert!(world.call("native_suggest_edit", loose).is_err());
+    let mut lines = args(95);
+    lines["granularity"] = json!("line");
+    assert!(world.call("native_suggest_edit", lines).is_err());
     {
         let mut state = world.state.lock().unwrap();
         state.changes[0]["op"] = json!({"p":8,"i":"old"});

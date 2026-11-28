@@ -165,7 +165,7 @@ The names below include the `native_` prefix used by the Rust MCP server.
 | Connection and projects (3) | `native_ping`, `native_list_projects`, `native_open_project` | Check the connection, discover accessible papers and inspect project metadata |
 | Find and read (3) | `native_list_files`, `native_search_project`, `native_read_file` | Navigate the tree, search text, read text/version or binary content |
 | Create and organize (7) | `native_create_project`, `native_create_doc`, `native_create_folder`, `native_upload_file`, `native_rename_entity`, `native_move_entity`, `native_delete_entity` | Create projects and manage project entities; upload paths remain confined |
-| Edit text (2) | `native_edit_file`, `native_find_and_replace` | Minimal full-file diffs or exact replacements; tracking `on`, `off` or `auto` |
+| Edit text (2) | `native_edit_file`, `native_find_and_replace` | Full-file edits or exact replacements, marked by word, sentence or paragraph; tracking `on`, `off` or `auto` |
 | Comments (9) | `native_list_comments`, `native_read_comment_thread`, `native_reply_comment`, `native_add_comment`, `native_resolve_comment`, `native_reopen_comment`, `native_delete_comment`, `native_edit_comment_message`, `native_delete_comment_message` | Read/filter review threads and manage exact comments/messages |
 | Track Changes (4) | `native_list_tracked_changes`, `native_set_track_changes`, `native_accept_changes`, `native_reject_changes` | Filter pending records, change only your own switch, review precise selections |
 | Cloud build (3) | `native_compile`, `native_read_log`, `native_label_pages` | Request an Overleaf cloud build, inspect its log and locate labels |
@@ -206,6 +206,23 @@ must survive unchanged apart from predicted position shifts; edits that touch
 them are refused. A server-side tracking switch can override `track:"off"`;
 the result reports effective tracking instead of silently changing that switch.
 Legacy `native_suggest_edit` always requests pending tracked changes.
+
+`granularity` sets how an edit is marked in Overleaf. The tool description tells
+the agent to pick it from the request:
+
+| `granularity` | marks | for requests such as |
+|---|---|---|
+| `paragraph` | each changed paragraph, replaced whole | rewrite, redraft |
+| `sentence` | each changed sentence, replaced whole | rephrase, reword, tighten |
+| `word` | only the changed words; changes split only by spaces or punctuation in a sentence join | polish, proofread, fix grammar |
+| `auto` (default) | words, with a sentence whose deleted plus inserted words outnumber its words as one change | no hint in the request |
+
+A level the request names wins, and an edit never marks more than the text the
+request asks to change ("rewrite this sentence" is `sentence`).
+
+In every mode an added sentence or paragraph is a plain insertion, and moved line
+breaks stay small changes. Unchanged text next to a pending suggestion is never
+absorbed; such a unit falls back to word changes.
 
 Accept/reject requires precise change IDs or explicit filters/`all`, with exact
 versions for every selected document. Message edits/deletes check the original
