@@ -355,7 +355,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         ("native_compile_local","Compile a fresh native project snapshot with live text versions and source hashes; never publish changes. Requires local latexmk and a TeX engine.",json!({"project_id":project,"path":path,"engine":{"type":"string","enum":["pdflatex","xelatex","lualatex"]}}),vec!["project_id","path"],true),
         ("native_read_file","Read current live text and native document version before proposing an edit or anchor.",json!({"project_id":project,"path":path}),vec!["project_id","path"],true),
         ("native_list_tracked_changes","Read the complete pending Track Changes inventory. Optional path selects one document; no changes are accepted or rejected.",json!({"project_id":project,"path":path}),vec!["project_id"],true),
-        ("native_suggest_edit","Suggest one exact replacement as pending Track Changes. Checks expected_version, preserves existing suggestions and verifies readback. Uncertain writes are never replayed.",json!({"project_id":project,"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"occurrence":occurrence,"expected_version":version,"operation_id":operation,"track":{"type":"string","const":"on"},"strict_version":{"type":"boolean","const":true}}),vec!["project_id","path","old_string","new_string","expected_version","operation_id"],false),
+        ("native_suggest_edit","Suggest one exact replacement as pending Track Changes, marked by word, sentence or paragraph. Checks expected_version, preserves existing suggestions and verifies readback. Uncertain writes are never replayed.",json!({"project_id":project,"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"occurrence":occurrence,"expected_version":version,"operation_id":operation,"track":{"type":"string","const":"on"},"strict_version":{"type":"boolean","const":true},"granularity":granularity_schema()}),vec!["project_id","path","old_string","new_string","expected_version","operation_id"],false),
         ("native_add_comment","Create a native comment anchored to exact quoted text at expected_version. On a race, a partial thread remains for reconciliation; no destructive rollback or retry.",json!({"project_id":project,"path":path,"quoted_text":{"type":"string","minLength":1},"content":{"type":"string"},"occurrence":occurrence,"expected_version":version,"operation_id":operation}),vec!["project_id","path","quoted_text","content","expected_version","operation_id"],false),
     ].into_iter().filter(|(name, ..)| !matches!(*name, "native_read_file" | "native_list_tracked_changes")).map(|(name,description,properties,required,read_only)|json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
@@ -382,6 +382,10 @@ pub(crate) fn is_mutation(name: &str) -> bool {
         .is_some_and(|d| d["annotations"]["readOnlyHint"] == false)
 }
 
+fn granularity_schema() -> Value {
+    json!({"type":"string","enum":["auto","word","sentence","paragraph"],"default":"auto",
+        "description":"How the edit is marked; pick from the request. paragraph: each changed paragraph replaced whole, for \"rewrite\" or \"redraft\". sentence: each changed sentence replaced whole, for \"rephrase\", \"reword\" or \"tighten\". word: only the changed words, for \"polish\", \"proofread\" or \"fix grammar\". A level the request names wins; never mark more than the text the request asks to change. auto (default, when the request gives no hint): words, with a mostly rewritten sentence as one change."})
+}
 /// Canonical capabilities, independent of helper aliases.
 pub fn native_operations() -> Vec<String> {
     definitions()

@@ -143,119 +143,36 @@ fn locate(text: &str, quote: &str, occurrence: Option<u64>) -> Result<usize> {
 }
 struct Replacement {
     ops: Vec<Value>,
-    text: String,
     position: usize,
     deleted: String,
     inserted: String,
 }
-fn replacement(before: &str, old: &str, new: &str, occurrence: Option<u64>) -> Result<Replacement> {
+/// The document after replacing one located occurrence of `old`.
+fn replacement(before: &str, old: &str, new: &str, occurrence: Option<u64>) -> Result<String> {
     ensure!(new.len() <= 32768, "replacement exceeds 32768 bytes");
     ensure!(old != new, "replacement makes no change");
     let offset = locate(before, old, occurrence)?;
-    let prefix: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    let suffix: usize = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    let deleted = old[prefix..old.len() - suffix].to_owned();
-    let inserted = new[prefix..new.len() - suffix].to_owned();
-    let position = before[..offset + prefix].encode_utf16().count();
-    let mut ops = Vec::new();
-    if !deleted.is_empty() {
-        ops.push(json!({"p":position,"d":deleted}));
-    }
-    if !inserted.is_empty() {
-        ops.push(json!({"p":position,"i":inserted}));
-    }
-    let text = format!("{}{}{}", &before[..offset], new, &before[offset + old.len()..]);
-    Ok(Replacement {
-        ops,
-        text,
-        position,
-        deleted,
-        inserted,
-    })
+    Ok(format!("{}{}{}", &before[..offset], new, &before[offset + old.len()..]))
 }
-fn no_overlap(before: &[Value], edit: &Replacement) -> Result<()> {
-    let start = edit.position;
-    let end = start + edit.deleted.encode_utf16().count();
-    for range in before {
+/// Whether the UTF-16 span `start..end` touches a pending change.
+fn touches(pending: &[Value], start: usize, end: usize) -> bool {
+    pending.iter().any(|range| {
         let op = &range["op"];
         let p = op["p"].as_u64().unwrap() as usize;
         let range_end = p + op["i"].as_str().map(|s| s.encode_utf16().count()).unwrap_or(0);
-        ensure!(
-            end < p || start > range_end,
-            "edit touches an existing pending change; choose unchanged surrounding text"
-        );
-    }
-    Ok(())
-}
-fn preserved(before: &[Value], after: &[Value], edit: &Replacement) -> bool {
-    let old_end = edit.position + edit.deleted.encode_utf16().count();
-    let delta = edit.inserted.encode_utf16().count() as i64 - edit.deleted.encode_utf16().count() as i64;
-    before.iter().all(|old| {
-        after.iter().find(|new| new["id"] == old["id"]).is_some_and(|new| {
-            let p = old["op"]["p"].as_u64().unwrap();
-            let expected = if p as usize >= old_end {
-                p as i64 + delta
-            } else {
-                p as i64
-            };
-            new["op"]["p"].as_i64() == Some(expected)
-                && new["op"]["i"] == old["op"]["i"]
-                && new["op"]["d"] == old["op"]["d"]
-                && new["metadata"] == old["metadata"]
-        })
+        !(end < p || start > range_end)
     })
 }
-fn tracked(after: &[Value], before: &[Value], edit: &Replacement, seed: &str, account: &str) -> Option<Vec<String>> {
-    if !preserved(before, after, edit) {
-        return None;
-    }
-    let original: BTreeSet<_> = before.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    let added: Vec<_> = after
-        .iter()
-        .filter(|c| !original.contains(c["id"].as_str().unwrap()))
-        .collect();
-    if added.len() != edit.ops.len() {
-        return None;
-    }
-    let mut expected: BTreeSet<_> = edit
-        .ops
-        .iter()
-        .map(|op| {
-            (
-                op.get("i").is_some(),
-                op.get("i").or_else(|| op.get("d")).unwrap().as_str().unwrap(),
-            )
-        })
-        .collect();
-    let mut ids = Vec::new();
-    for change in added {
-        let op = &change["op"];
-        let change_id = change["id"].as_str().unwrap();
-        let p = op["p"].as_u64().unwrap() as usize;
-        let kind = op.get("i").is_some();
-        let text = op.get("i").or_else(|| op.get("d")).unwrap().as_str().unwrap();
-        if !change_id.starts_with(seed)
-            || author(&change["metadata"]) != Some(account)
-            || p < edit.position
-            || p > edit.position + edit.inserted.encode_utf16().count()
-            || !expected.remove(&(kind, text))
-        {
-            return None;
-        }
-        ids.push(change_id.into());
-    }
-    expected.is_empty().then_some(ids)
+fn no_overlap(before: &[Value], edit: &Replacement) -> Result<()> {
+    ensure!(
+        !touches(
+            before,
+            edit.position,
+            edit.position + edit.deleted.encode_utf16().count()
+        ),
+        "edit touches an existing pending change; choose unchanged surrounding text"
+    );
+    Ok(())
 }
 fn baseline(socket: &mut Socket, doc: &str, expected: u64) -> Result<Snapshot> {
     let snap = socket.join(doc)?;
@@ -370,7 +287,7 @@ pub(super) fn definitions() -> Vec<Value> {
         "old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},
         "occurrence":{"type":"integer","minimum":1},"replace_all":{"type":"boolean"},
         "expected_version":{"type":"integer","minimum":0},"operation_id":{"type":"string","format":"uuid"},
-        "track":{"type":"string","enum":["on","off","auto"],"default":"on"},"strict_version":{"type":"boolean","const":true}});
+        "track":{"type":"string","enum":["on","off","auto"],"default":"on"},"strict_version":{"type":"boolean","const":true},"granularity":super::granularity_schema()});
     [
         ("native_list_tracked_changes", "Read pending changes with author, document, kind and text filters. A supplied limit reports truncation explicitly.", Value::Object(filter), vec!["project_id"], true),
         ("native_edit_file", "Edit live text with a minimal versioned diff or exact replacement. Explicit tracking and pending-change preservation are verified; direct editing requires its own capability.", edit.clone(), vec!["project_id","expected_version","operation_id"], false),
@@ -379,7 +296,37 @@ pub(super) fn definitions() -> Vec<Value> {
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
         "annotations":{"readOnlyHint":read,"destructiveHint":false,"idempotentHint":true}})).collect()
 }
-fn minimal(before: &str, after: &str) -> Result<Replacement> {
+/// Words (letters, digits, `_`), control words such as `\citep`, whitespace
+/// runs and single other characters; together they spell the text exactly.
+fn tokens(text: &str) -> Vec<&str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_whitespace() {
+            rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len())
+        } else if word(c) {
+            rest.find(|c: char| !word(c)).unwrap_or(rest.len())
+        } else if c == '\\' && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            1 + rest[1..]
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len() - 1)
+        } else {
+            c.len_utf8()
+        };
+        let (token, tail) = rest.split_at(len);
+        out.push(token);
+        rest = tail;
+    }
+    out
+}
+/// How tracked changes are marked: `word` changes whole words, `sentence` and
+/// `paragraph` replace each changed sentence or paragraph whole, and `auto`
+/// marks words but turns a sentence whose deleted plus inserted words outnumber
+/// its words into one change. Changes split only by spaces or punctuation within
+/// a sentence always join. Unchanged text next to a pending change is never
+/// absorbed, so those suggestions survive.
+fn components(before: &str, after: &str, pending: &[Value], granularity: &str) -> Result<Vec<Replacement>> {
     ensure!(before != after, "edit makes no change");
     let prefix: usize = before
         .chars()
@@ -394,73 +341,182 @@ fn minimal(before: &str, after: &str) -> Result<Replacement> {
         .take_while(|(a, b)| a == b)
         .map(|(c, _)| c.len_utf8())
         .sum();
-    let deleted = before[prefix..before.len() - suffix].to_owned();
-    let inserted = after[prefix..after.len() - suffix].to_owned();
-    let position = before[..prefix].encode_utf16().count();
-    let mut ops = Vec::new();
-    if !deleted.is_empty() {
-        ops.push(json!({"p":position,"d":deleted}));
+    // Diff whole paragraphs, so sentences and paragraphs keep their unchanged words.
+    let start = before[..prefix].rfind("\n\n").map_or(0, |i| i + 2);
+    let tail = before[before.len() - suffix..].find("\n\n").unwrap_or(suffix);
+    let old = tokens(&before[start..before.len() - suffix + tail]);
+    let new = tokens(&after[start..after.len() - suffix + tail]);
+    let mut at = vec![before[..start].encode_utf16().count()];
+    for t in &old {
+        at.push(at[at.len() - 1] + t.encode_utf16().count());
     }
-    if !inserted.is_empty() {
-        ops.push(json!({"p":position,"i":inserted}));
-    }
-    Ok(Replacement {
-        ops,
-        text: after.into(),
-        position,
-        deleted,
-        inserted,
-    })
-}
-// Keep unchanged islands untouched so pending suggestions between separate edits survive.
-fn components(before: &str, after: &str) -> Result<Vec<Replacement>> {
-    let diff = similar::TextDiff::configure()
-        .timeout(std::time::Duration::from_secs(1))
-        .diff_chars(before, after);
-    let mut out = Vec::new();
-    let mut position = 0;
-    let mut start = 0;
-    let mut deleted = String::new();
-    let mut inserted = String::new();
-    fn flush(out: &mut Vec<Replacement>, start: usize, deleted: &mut String, inserted: &mut String) {
-        if deleted.is_empty() && inserted.is_empty() {
-            return;
+    let word = |t: &&str| t.starts_with(char::is_alphanumeric);
+    let count = |ts: &[&str]| ts.iter().filter(|t| word(t)).count();
+    let blank = |ts: &[&str]| ts.iter().all(|t| t.trim().is_empty());
+    // A level: the unit of every old token (one more for the end), and per unit
+    // its word count and its span without trailing space.
+    let level = |end: &dyn Fn(usize, &str) -> bool| {
+        let mut unit = vec![0];
+        for (i, t) in old.iter().enumerate() {
+            unit.push(unit[i] + (t.trim().is_empty() && end(i, t)) as usize);
         }
-        let mut ops = Vec::new();
-        if !deleted.is_empty() {
-            ops.push(json!({"p":start,"d":deleted}));
-        }
-        if !inserted.is_empty() {
-            ops.push(json!({"p":start,"i":inserted}));
-        }
-        out.push(Replacement {
-            ops,
-            text: String::new(),
-            position: start,
-            deleted: std::mem::take(deleted),
-            inserted: std::mem::take(inserted),
-        });
-    }
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Equal => {
-                flush(&mut out, start, &mut deleted, &mut inserted);
-                position += change.value().encode_utf16().count();
-                start = position;
+        let mut words = vec![0; unit[old.len()] + 1];
+        let mut span = vec![(usize::MAX, 0); unit[old.len()] + 1];
+        for (i, t) in old.iter().enumerate() {
+            let u = unit[i];
+            words[u] += word(t) as usize;
+            span[u].0 = span[u].0.min(i);
+            if !t.trim().is_empty() {
+                span[u].1 = i + 1;
             }
-            similar::ChangeTag::Delete => {
-                deleted.push_str(change.value());
-                position += change.value().encode_utf16().count();
+        }
+        (unit, words, span)
+    };
+    // A sentence ends at a blank line, or at . ? ! before a capital or a command,
+    // so "et al. (2020)" and "e.g. the" do not end one.
+    let sentence = level(&|i, t| {
+        t.contains("\n\n")
+            || (i > 0
+                && matches!(old[i - 1], "." | "?" | "!")
+                && old
+                    .get(i + 1)
+                    .is_none_or(|n| n.starts_with(|c: char| c.is_uppercase() || c == '\\')))
+    });
+    let paragraph = level(&|_, t| t.contains("\n\n"));
+    let kept = |a: usize, b: usize| a >= b || !touches(pending, at[a], at[b]);
+    // [old start, old end, new start, new end] in tokens.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut hunks: Vec<[usize; 4]> = Vec::new();
+    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Histogram, &old, &new, Some(deadline)) {
+        let (tag, o, n) = op.as_tag_tuple();
+        if tag == similar::DiffTag::Equal {
+            continue;
+        }
+        match hunks.last_mut() {
+            Some(h)
+                if (h[1], h[3]) == (o.start, n.start)
+                    || (old[h[1]..o.start].iter().all(|t| !word(t))
+                        && sentence.0[h[1]] == sentence.0[o.start]
+                        && kept(h[1], o.start)) =>
+            {
+                [h[1], h[3]] = [o.end, n.end]
             }
-            similar::ChangeTag::Insert => inserted.push_str(change.value()),
+            _ => hunks.push([o.start, o.end, n.start, n.end]),
         }
     }
-    flush(&mut out, start, &mut deleted, &mut inserted);
+    let levels = match granularity {
+        "word" => vec![],
+        "sentence" => vec![(&sentence, true)],
+        "paragraph" => vec![(&paragraph, true)],
+        _ => vec![(&sentence, false)],
+    };
+    for ((unit, words, span), whole) in levels {
+        // A pure insertion at the edge of a unit, such as a new sentence, stays
+        // an insertion and leaves its neighbours unmarked.
+        let edge = |h: &[usize; 4]| {
+            let u = unit[h[0]];
+            blank(&old[h[0]..h[1]]) && (h[0] <= span[u].0 || h[0] >= span[u].1)
+        };
+        let mut out: Vec<[usize; 4]> = Vec::new();
+        for group in hunks.chunk_by(|a, b| unit[a[0]] == unit[b[0]] && !edge(a) && !edge(b)) {
+            let (first, last) = (group[0], group[group.len() - 1]);
+            let u = unit[first[0]];
+            let changed: usize = group
+                .iter()
+                .map(|h| count(&old[h[0]..h[1]]) + count(&new[h[2]..h[3]]))
+                .sum();
+            let (a, b) = if whole {
+                let floor = out.last().map_or(0, |h| h[1]);
+                (first[0].min(span[u].0.max(floor)), last[1].max(span[u].1))
+            } else {
+                (first[0], last[1])
+            };
+            let mut gaps = vec![(a, first[0]), (last[1], b)];
+            gaps.extend(group.windows(2).map(|w| (w[0][1], w[1][0])));
+            let clear = gaps.into_iter().all(|(x, y)| kept(x, y));
+            // Moved line breaks alone never turn a unit into one change.
+            let real = group
+                .iter()
+                .any(|h| !blank(&old[h[0]..h[1]]) || !blank(&new[h[2]..h[3]]));
+            if real && !edge(&first) && (whole || changed > words[u]) && clear {
+                out.push([a, b, first[2] - (first[0] - a), last[3] + (b - last[1])]);
+            } else {
+                out.extend_from_slice(group);
+            }
+        }
+        hunks = out;
+    }
+    let out = hunks;
     ensure!(
         out.len() <= 4096,
         "too many disjoint edits; submit a smaller versioned edit"
     );
-    Ok(out)
+    Ok(out
+        .into_iter()
+        .map(|[a, b, c, d]| {
+            let (deleted, inserted) = (old[a..b].concat(), new[c..d].concat());
+            // Spaces and line breaks both sides share at the ends stay unmarked.
+            let shared = |x: &mut dyn Iterator<Item = char>, y: &mut dyn Iterator<Item = char>| -> usize {
+                x.zip(y)
+                    .take_while(|(p, q)| p == q && p.is_whitespace())
+                    .map(|(p, _)| p.len_utf8())
+                    .sum()
+            };
+            let lead = shared(&mut deleted.chars(), &mut inserted.chars());
+            let trail = shared(&mut deleted[lead..].chars().rev(), &mut inserted[lead..].chars().rev());
+            let position = at[a] + deleted[..lead].encode_utf16().count();
+            let deleted = deleted[lead..deleted.len() - trail].to_owned();
+            let inserted = inserted[lead..inserted.len() - trail].to_owned();
+            let mut ops = Vec::new();
+            if !deleted.is_empty() {
+                ops.push(json!({"p":position,"d":deleted}));
+            }
+            if !inserted.is_empty() {
+                ops.push(json!({"p":position,"i":inserted}));
+            }
+            Replacement {
+                ops,
+                position,
+                deleted,
+                inserted,
+            }
+        })
+        .collect())
+}
+/// Plans the tracked pieces of an edit and refuses credentials or contact
+/// with pending changes before anything is sent.
+fn pieces(
+    client: &Client,
+    before: &str,
+    after: &str,
+    pending: &[Value],
+    granularity: &str,
+) -> Result<Vec<Replacement>> {
+    let pieces = components(before, after, pending, granularity)?;
+    for piece in &pieces {
+        ensure!(
+            client.redact(&piece.deleted) == piece.deleted && client.redact(&piece.inserted) == piece.inserted,
+            "edit must not contain credentials"
+        );
+        no_overlap(pending, piece)?;
+    }
+    Ok(pieces)
+}
+fn granularity(args: &Map<String, Value>) -> Result<&str> {
+    let value = args.get("granularity").map_or(Some("auto"), Value::as_str);
+    value
+        .filter(|g| matches!(*g, "auto" | "word" | "sentence" | "paragraph"))
+        .ok_or_else(|| anyhow!("granularity must be auto, word, sentence or paragraph"))
+}
+/// Ops for one submission: later pieces first, so earlier positions hold.
+fn ops(pieces: &[Replacement]) -> Value {
+    json!(
+        pieces
+            .iter()
+            .rev()
+            .flat_map(|piece| piece.ops.clone())
+            .collect::<Vec<_>>()
+    )
 }
 fn batch_preserved(before: &[Value], after: &[Value], edits: &[Replacement]) -> bool {
     before.iter().all(|old| {
@@ -581,7 +637,7 @@ fn full_edit(client: &mut Client, session: &NativeSession, name: &str, args: &Ma
         !args.contains_key("content") || !args.contains_key("new_content"),
         "use new_content or content, never both"
     );
-    let edit = if let Some(content) = args.get("new_content").or_else(|| args.get("content")) {
+    let text = if let Some(content) = args.get("new_content").or_else(|| args.get("content")) {
         ensure!(
             name == "native_edit_file"
                 && !args.contains_key("old_string")
@@ -594,7 +650,7 @@ fn full_edit(client: &mut Client, session: &NativeSession, name: &str, args: &Ma
             .as_str()
             .filter(|s| s.len() <= super::LIMIT as usize)
             .ok_or_else(|| anyhow!("content must be bounded text"))?;
-        minimal(&before.text, content)?
+        content.to_owned()
     } else {
         let old = need(args, "old_string")?;
         ensure!(old.len() <= 32768, "old_string too large");
@@ -622,23 +678,13 @@ fn full_edit(client: &mut Client, session: &NativeSession, name: &str, args: &Ma
             );
             let after = before.text.replace(old, new);
             ensure!(after.len() <= super::LIMIT as usize, "result too large");
-            minimal(&before.text, &after)?
+            after
         } else {
             replacement(&before.text, old, new, occurrence)?
         }
     };
-    let pieces = components(&before.text, &edit.text)?;
-    for piece in &pieces {
-        ensure!(
-            client.redact(&piece.deleted) == piece.deleted && client.redact(&piece.inserted) == piece.inserted,
-            "edit must not contain credentials"
-        );
-    }
     let original = changes(client, doc)?;
-    for piece in &pieces {
-        no_overlap(&original, piece)?;
-    }
-    let ops: Vec<_> = pieces.iter().rev().flat_map(|piece| piece.ops.clone()).collect();
+    let pieces = pieces(client, &before.text, &text, &original, granularity(args)?)?;
     unchanged(&mut socket, doc, &before)?;
     let seed = format!("{:x}", Sha256::digest(need(args, "operation_id")?.as_bytes()));
     let seed = &seed[..18];
@@ -648,14 +694,14 @@ fn full_edit(client: &mut Client, session: &NativeSession, name: &str, args: &Ma
         name,
         args,
         json!({"operation":name,"doc_id":doc,"path":path,"version_before":before.version,
-        "before_sha256":format!("{:x}",Sha256::digest(before.text.as_bytes())),"after_sha256":format!("{:x}",Sha256::digest(edit.text.as_bytes())),"tracked":tracked_mode,"requested_track":track,"track_mode":track,"track_overridden":track=="off" && forced}),
+        "before_sha256":format!("{:x}",Sha256::digest(before.text.as_bytes())),"after_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),"tracked":tracked_mode,"requested_track":track,"track_mode":track,"track_overridden":track=="off" && forced}),
         |client, receipt| {
             unchanged(&mut socket, doc, &before)?;
             ensure!(
                 changes(client, doc)? == original,
                 "pending changes changed; no edit submitted"
             );
-            socket.apply(doc, json!(ops), before.version, tracked_mode.then_some(seed))?;
+            socket.apply(doc, ops(&pieces), before.version, tracked_mode.then_some(seed))?;
             let after = socket.refresh(doc)?;
             let pending = changes(client, doc)?;
             let final_read = socket.refresh(doc)?;
@@ -667,9 +713,9 @@ fn full_edit(client: &mut Client, session: &NativeSession, name: &str, args: &Ma
             let original_ids: BTreeSet<_> = original.iter().map(|v| v["id"].as_str().unwrap()).collect();
             let no_new = pending.iter().all(|v| original_ids.contains(v["id"].as_str().unwrap()));
             receipt.verified = after.version == before.version + 1
-                && after.text == edit.text
+                && after.text == text
                 && final_read.version == after.version
-                && final_read.text == edit.text
+                && final_read.text == text
                 && !socket.concurrent
                 && batch_preserved(&original, &pending, &pieces)
                 && ids.is_some()
@@ -777,18 +823,14 @@ pub(super) fn call(
             socket.project["features"]["trackChanges"] == true,
             "native Track Changes unavailable for this project; no edit attempted"
         );
-        let edit = replacement(
+        let text = replacement(
             &before.text,
             need(args, "old_string")?,
             args["new_string"].as_str().unwrap(),
             occurrence,
         )?;
-        ensure!(
-            client.redact(&edit.deleted) == edit.deleted && client.redact(&edit.inserted) == edit.inserted,
-            "suggestion must not contain credentials"
-        );
         let original = changes(client, doc)?;
-        no_overlap(&original, &edit)?;
+        let pieces = pieces(client, &before.text, &text, &original, granularity(args)?)?;
         unchanged(&mut socket, doc, &before)?;
         let seed = &binding[..18];
         let details = json!({"operation":name,"doc_id":doc,"path":path,"version_before":before.version,"tracked":false,"change_ids":[],"seed":seed});
@@ -798,20 +840,20 @@ pub(super) fn call(
             return Ok(outcome(&receipt, true));
         }
         let attempt = (|| -> Result<()> {
-            socket.apply(doc, json!(edit.ops), before.version, Some(seed))?;
+            socket.apply(doc, ops(&pieces), before.version, Some(seed))?;
             let after = socket.refresh(doc)?;
             receipt.details["version_after"] = json!(after.version);
             let pending = changes(client, doc)?;
             let final_read = socket.refresh(doc)?;
-            let ids = tracked(&pending, &original, &edit, seed, &client.account);
+            let ids = batch_tracked(&pending, &original, &pieces, seed, &client.account);
             let verified = after.version == before.version + 1
                 && final_read.version == after.version
-                && after.text == edit.text
-                && final_read.text == edit.text
+                && after.text == text
+                && final_read.text == text
                 && !socket.concurrent
                 && ids.is_some();
             receipt.details["tracked"] = json!(ids.is_some());
-            receipt.details["originals_preserved"] = json!(preserved(&original, &pending, &edit));
+            receipt.details["originals_preserved"] = json!(batch_preserved(&original, &pending, &pieces));
             receipt.details["change_ids"] = json!(ids.unwrap_or_default());
             receipt.details["pending_count"] = json!(pending.len());
             receipt.verified = verified;
@@ -914,15 +956,139 @@ fn finish(path: &std::path::Path, receipt: &Receipt) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply(before: &str, pieces: &[Replacement]) -> String {
+        let mut units: Vec<u16> = before.encode_utf16().collect();
+        for piece in pieces.iter().rev() {
+            let end = piece.position + piece.deleted.encode_utf16().count();
+            assert_eq!(String::from_utf16(&units[piece.position..end]).unwrap(), piece.deleted);
+            units.splice(piece.position..end, piece.inserted.encode_utf16());
+        }
+        String::from_utf16(&units).unwrap()
+    }
+    fn marked(before: &str, after: &str, pending: &[Value], granularity: &str) -> Vec<(String, String)> {
+        let pieces = components(before, after, pending, granularity).unwrap();
+        assert_eq!(apply(before, &pieces), after);
+        pieces.into_iter().map(|p| (p.deleted, p.inserted)).collect()
+    }
+    fn changed(before: &str, after: &str, pending: &[Value]) -> Vec<(String, String)> {
+        marked(before, after, pending, "auto")
+    }
+    fn pair(deleted: &str, inserted: &str) -> (String, String) {
+        (deleted.into(), inserted.into())
+    }
     #[test]
-    fn full_edit_minimizes_unicode_diff_and_change_filters_stay_precise() {
-        let edit = minimal("α😀 model!", "α😀 better model!").unwrap();
-        assert_eq!(edit.ops, vec![json!({"p":4,"i":"better "})]);
-        let edit = minimal("", "😀").unwrap();
-        assert_eq!(edit.ops, vec![json!({"p":0,"i":"😀"})]);
-        assert!(minimal("same", "same").is_err());
-        let pieces = components("bad KEEP bad", "good KEEP good").unwrap();
+    fn tracked_edits_change_whole_words_and_rewritten_sentences() {
+        let text = r"See \citep{li_2020}, H$_2$O.";
+        assert_eq!(tokens(text).concat(), text);
+        assert!(tokens(text).contains(&r"\citep") && tokens(text).contains(&"li_2020"));
+        assert_eq!(changed("α😀 model!", "α😀 better model!", &[]).len(), 1);
+        assert_eq!(changed("", "😀", &[]), vec![pair("", "😀")]);
+        assert!(components("same", "same", &[], "auto").is_err());
+        assert_eq!(
+            changed("the vapor abundance is large", "the vapour abundance is large", &[]),
+            vec![pair("vapor", "vapour")]
+        );
+        let before = "Condensation can inhibit moist convection when the vapor abundance is large.";
+        let after = "Condensation may inhibit moist convection when the vapor abundance is high.";
+        assert_eq!(
+            changed(before, after, &[]),
+            vec![pair("can", "may"), pair("large", "high")]
+        );
+        let before = "This figure uses red, green and other colours in the panels.";
+        let after = "This figure uses blue, yellow and other colours in the panels.";
+        assert_eq!(changed(before, after, &[]), vec![pair("red, green", "blue, yellow")]);
+        let before = "We keep this one. The old model was very slow here. Last one stays.\n\nNext paragraph.";
+        let after = "We keep this one. A new method runs much faster here. Last one stays.\n\nNext paragraph.";
+        assert_eq!(
+            changed(before, after, &[]),
+            vec![pair("The old model was very slow", "A new method runs much faster")]
+        );
+        let before = "Old words fill this. More old words here.\n\nKeep.";
+        let after = "New text fills that. Other new lines there.\n\nKeep.";
+        assert_eq!(
+            changed(before, after, &[]),
+            vec![
+                pair("Old words fill this", "New text fills that"),
+                pair("More old words here", "Other new lines there")
+            ]
+        );
+        assert_eq!(
+            changed("Alpha beta gamma.", "One beta two.", &[]),
+            vec![pair("Alpha beta gamma", "One beta two")]
+        );
+        let pending = vec![json!({"id":"original","op":{"p":6,"i":"beta"},"metadata":{"user_id":"author"}})];
+        let kept = vec![pair("Alpha", "One"), pair("gamma", "two")];
+        assert_eq!(changed("Alpha beta gamma.", "One beta two.", &pending), kept);
+        assert_eq!(marked("Alpha beta gamma.", "One beta two.", &pending, "sentence"), kept);
+    }
+    #[test]
+    fn word_sentence_and_paragraph_modes_mark_whole_units() {
+        assert_eq!(
+            marked("Alpha beta gamma.", "One beta two.", &[], "word"),
+            vec![pair("Alpha", "One"), pair("gamma", "two")]
+        );
+        let before = "We keep this one. The old model was slow. Last one stays.";
+        let after = "We keep this one. The old model was fast. Last one stays.";
+        assert_eq!(marked(before, after, &[], "auto"), vec![pair("slow", "fast")]);
+        assert_eq!(
+            marked(before, after, &[], "sentence"),
+            vec![pair("The old model was slow.", "The old model was fast.")]
+        );
+        let before = "First sentence here. Second one too.\n\nOther paragraph.";
+        let after = "First sentence there. Second one also.\n\nOther paragraph.";
+        assert_eq!(
+            marked(before, after, &[], "sentence"),
+            vec![
+                pair("First sentence here.", "First sentence there."),
+                pair("Second one too.", "Second one also.")
+            ]
+        );
+        assert_eq!(
+            marked(before, after, &[], "paragraph"),
+            vec![pair(
+                "First sentence here. Second one too.",
+                "First sentence there. Second one also."
+            )]
+        );
+        assert_eq!(
+            marked("pressure later\n\\citep{x}.", "pressure \n\\citep{x}.", &[], "word"),
+            vec![pair("later", "")]
+        );
+        assert_eq!(
+            marked(
+                "Keep this. The first is a\nseparation.",
+                "Keep this. The first\nis a separation.",
+                &[],
+                "sentence"
+            )
+            .len(),
+            2
+        );
+        let before = "As shown by Li et al. (2020), the model works. Next one.";
+        let after = "As shown by Li et al. (2020), the model fails. Next one.";
+        assert_eq!(
+            marked(before, after, &[], "sentence"),
+            vec![pair(
+                "As shown by Li et al. (2020), the model works.",
+                "As shown by Li et al. (2020), the model fails."
+            )]
+        );
+        let (before, after) = ("First one. Second one.", "First one. New middle. Second one.");
+        for g in ["auto", "sentence"] {
+            let pieces = marked(before, after, &[], g);
+            assert!(pieces.len() == 1 && pieces[0].0.is_empty(), "{g}: {pieces:?}");
+        }
+        assert_eq!(marked(before, after, &[], "paragraph"), vec![pair(before, after)]);
+        let args = |g: Value| json!({ "granularity": g }).as_object().unwrap().clone();
+        assert_eq!(granularity(&Map::new()).unwrap(), "auto");
+        assert_eq!(granularity(&args(json!("paragraph"))).unwrap(), "paragraph");
+        assert!(granularity(&args(json!("line"))).is_err());
+        assert!(granularity(&args(json!(1))).is_err());
+    }
+    #[test]
+    fn pending_changes_between_pieces_survive_and_filters_stay_precise() {
         let pending = vec![json!({"id":"original","op":{"p":4,"i":"KEEP"},"metadata":{"user_id":"author"}})];
+        let pieces = components("bad KEEP bad", "good KEEP good", &pending, "auto").unwrap();
         assert_eq!(pieces.len(), 2);
         for piece in &pieces {
             assert!(no_overlap(&pending, piece).is_ok());
@@ -937,18 +1103,8 @@ mod tests {
     #[test]
     fn replacement_keeps_utf16_boundaries_and_rejects_overlapping_ambiguity() {
         assert!(replacement("α😀 aaa", "aa", "X", None).is_err());
-        let edit = replacement("α😀 aaa", "aa", "X", Some(2)).unwrap();
-        assert_eq!(edit.text, "α😀 aX");
-        assert_eq!(edit.position, 5);
-        assert_eq!(edit.ops, vec![json!({"p":5,"d":"aa"}), json!({"p":5,"i":"X"})]);
-        let edit = replacement("α 😀a Tail", "😀a", "😀b", None).unwrap();
-        assert_eq!(edit.position, 4);
-        assert_eq!(edit.deleted, "a");
-        assert_eq!(edit.inserted, "b");
-        let edit = replacement("α😀 old!", "old", "", None).unwrap();
-        assert_eq!(edit.text, "α😀 !");
-        assert_eq!(edit.ops, vec![json!({"p":4,"d":"old"})]);
-        let edit = replacement("α😀 model!", "model", "better model", None).unwrap();
-        assert_eq!(edit.ops, vec![json!({"p":4,"i":"better "})]);
+        assert_eq!(replacement("α😀 aaa", "aa", "X", Some(2)).unwrap(), "α😀 aX");
+        assert_eq!(replacement("α😀 old!", "old", "", None).unwrap(), "α😀 !");
+        assert!(replacement("same", "same", "same", None).is_err());
     }
 }
