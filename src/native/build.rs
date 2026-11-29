@@ -32,8 +32,20 @@ pub(super) struct Capture {
     pub(super) project: Value,
     /// Pending Track Changes per document.
     pub(super) pending: BTreeMap<String, usize>,
+    /// Someone changed the project while it was read; each document still matches its version.
+    pub(super) concurrent: bool,
 }
-pub(super) fn capture(client: &mut Client) -> Result<Capture> {
+/// A snapshot no other change touched, as a build must have.
+fn capture(client: &mut Client) -> Result<Capture> {
+    let capture = snapshot(client)?;
+    ensure!(
+        !capture.concurrent,
+        "native project changed during text snapshot; read again"
+    );
+    Ok(capture)
+}
+/// Every text document at its live version, read one after another.
+pub(super) fn snapshot(client: &mut Client) -> Result<Capture> {
     let mut socket = client.socket()?;
     let docs = edits::documents(&socket.project)?;
     let compiler = socket.project["compiler"].as_str().unwrap_or("pdflatex").to_owned();
@@ -57,15 +69,12 @@ pub(super) fn capture(client: &mut Client) -> Result<Capture> {
         );
         socket.leave()?;
     }
-    ensure!(
-        !socket.concurrent,
-        "native project changed during text snapshot; read again"
-    );
     Ok(Capture {
         docs: result,
         compiler,
         project: socket.project.clone(),
         pending,
+        concurrent: socket.concurrent,
     })
 }
 fn digest(bytes: &[u8]) -> String {
@@ -343,6 +352,7 @@ mod tests {
             compiler: "pdflatex".into(),
             project: Value::Null,
             pending: Default::default(),
+            concurrent: false,
         };
         overlay(root.path(), &live).unwrap();
         assert_eq!(

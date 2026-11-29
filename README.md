@@ -175,8 +175,9 @@ The four helpers are `native_suggest_edit`, the pending-only exact
 replacement alias; `native_compile_local`, a local TeX build from a verified
 live-text snapshot and exported assets; and `native_check` and `native_outline`,
 the Git-mode `check` and `outline` run on a versioned snapshot of the live text,
-so a native-only session keeps them. The read-only helpers need only the
-`read_file` capability. `native_compile` uses Overleaf's cloud
+so a native-only session keeps them. They follow the project's `interleaf.toml`,
+and an edit by someone else during the read is reported, not refused. The
+read-only helpers need only the `read_file` capability. `native_compile` uses Overleaf's cloud
 compiler; it is not the local snapshot helper. Local compilation needs TeX Live
 and `latexmk`, and local fonts/packages can differ from the server. Snapshot
 assets are not certified as one atomic Overleaf export.
