@@ -119,8 +119,8 @@ limits are in `src/rules.toml`.
 
 ## Native Overleaf collaboration
 
-The Rust backend provides 33 canonical native tools and two
-compatibility helpers. It uses Overleaf's editor services directly, without
+The Rust backend provides 33 canonical native tools and four
+helpers. It uses Overleaf's editor services directly, without
 `overleaf-mcp-native`, Node, npm, a Python adapter or a worker browser. The Git
 workflow above remains separate.
 
@@ -171,9 +171,12 @@ The names below include the `native_` prefix used by the Rust MCP server.
 | Cloud build (3) | `native_compile`, `native_read_log`, `native_label_pages` | Request an Overleaf cloud build, inspect its log and locate labels |
 | Native history (2) | `native_list_history`, `native_diff_file` | Inspect Overleaf history and file differences |
 
-The two additional helpers are `native_suggest_edit`, the pending-only exact
-replacement alias, and `native_compile_local`, a local TeX build from a verified
-live-text snapshot and exported assets. `native_compile` uses Overleaf's cloud
+The four helpers are `native_suggest_edit`, the pending-only exact
+replacement alias; `native_compile_local`, a local TeX build from a verified
+live-text snapshot and exported assets; and `native_check` and `native_outline`,
+the Git-mode `check` and `outline` run on a versioned snapshot of the live text,
+so a native-only session keeps them. The read-only helpers need only the
+`read_file` capability. `native_compile` uses Overleaf's cloud
 compiler; it is not the local snapshot helper. Local compilation needs TeX Live
 and `latexmk`, and local fonts/packages can differ from the server. Snapshot
 assets are not certified as one atomic Overleaf export.

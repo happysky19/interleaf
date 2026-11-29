@@ -5,7 +5,8 @@ use crate::text::{env_spans, re};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::LazyLock;
 
 #[derive(Deserialize)]
@@ -73,6 +74,27 @@ pub fn lint(doc: &Doc, s: &Settings) -> Result<Vec<String>> {
         }
     }
     Ok(hits)
+}
+
+/// Structure, wording and journal findings for a document whose files are under `root`.
+pub fn findings(root: &Path, doc: &Doc, s: &Settings) -> Result<Vec<String>> {
+    let keys: BTreeSet<String> = crate::cite::entries(root, doc)?.into_iter().map(|e| e.key).collect();
+    let mut out = vec![];
+    for (title, items) in crate::tex::check_structure(doc, &keys) {
+        if !items.is_empty() {
+            out.push(format!("{title} ({}):", items.len()));
+            out.extend(items.iter().take(40).map(|x| format!("  {x}")));
+        }
+    }
+    let hits = lint(doc, s)?;
+    if !hits.is_empty() {
+        out.push(format!("wording ({}):", hits.len()));
+        out.extend(hits.iter().take(60).map(|x| format!("  {x}")));
+    }
+    if let Some(j) = &s.journal {
+        out.extend(journal(doc, j));
+    }
+    Ok(out)
 }
 
 fn cut(text: &str, spans: Vec<(usize, usize, std::ops::Range<usize>)>) -> String {

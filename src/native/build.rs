@@ -20,27 +20,33 @@ const LIMITATIONS: [&str; 2] = [
 ];
 
 #[derive(PartialEq, Eq)]
-struct Document {
-    id: String,
-    version: u64,
-    text: String,
+pub(super) struct Document {
+    pub(super) id: String,
+    pub(super) version: u64,
+    pub(super) text: String,
 }
-struct Capture {
-    docs: BTreeMap<String, Document>,
-    compiler: String,
+pub(super) struct Capture {
+    pub(super) docs: BTreeMap<String, Document>,
+    pub(super) compiler: String,
+    /// The joined project, for its file tree.
+    pub(super) project: Value,
+    /// Pending Track Changes per document.
+    pub(super) pending: BTreeMap<String, usize>,
 }
-fn capture(client: &mut Client) -> Result<Capture> {
+pub(super) fn capture(client: &mut Client) -> Result<Capture> {
     let mut socket = client.socket()?;
     let docs = edits::documents(&socket.project)?;
     let compiler = socket.project["compiler"].as_str().unwrap_or("pdflatex").to_owned();
     let mut total = 0usize;
     let mut result = BTreeMap::new();
+    let mut pending = BTreeMap::new();
     for (path, id) in docs {
         let snapshot = socket.join(&id)?;
         total = total
             .checked_add(snapshot.text.len())
             .ok_or_else(|| anyhow!("native text snapshot too large"))?;
         ensure!(total <= TEXT_LIMIT, "native text snapshot exceeds 32 MiB");
+        pending.insert(path.clone(), snapshot.ranges["changes"].as_array().map_or(0, Vec::len));
         result.insert(
             path,
             Document {
@@ -55,7 +61,12 @@ fn capture(client: &mut Client) -> Result<Capture> {
         !socket.concurrent,
         "native project changed during text snapshot; read again"
     );
-    Ok(Capture { docs: result, compiler })
+    Ok(Capture {
+        docs: result,
+        compiler,
+        project: socket.project.clone(),
+        pending,
+    })
 }
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -161,7 +172,7 @@ fn extract_archive(bytes: &[u8], root: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn overlay(root: &Path, capture: &Capture) -> Result<()> {
+pub(super) fn overlay(root: &Path, capture: &Capture) -> Result<()> {
     for (path, doc) in &capture.docs {
         let target = crate::text::project_path(root, Path::new(path))?;
         fs::create_dir_all(target.parent().unwrap())?;
@@ -185,7 +196,7 @@ fn private_directory(path: &Path) -> Result<()> {
     }
     check_receipt_dir(path)
 }
-fn build_root(session: &NativeSession, project: &str) -> Result<PathBuf> {
+pub(super) fn build_root(session: &NativeSession, project: &str) -> Result<PathBuf> {
     private_directory(&session.receipts)?;
     let builds = session.receipts.join("builds");
     private_directory(&builds)?;
@@ -330,6 +341,8 @@ mod tests {
                 },
             )]),
             compiler: "pdflatex".into(),
+            project: Value::Null,
+            pending: Default::default(),
         };
         overlay(root.path(), &live).unwrap();
         assert_eq!(

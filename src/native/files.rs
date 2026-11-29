@@ -106,6 +106,15 @@ fn tree(project: &Value) -> Result<Tree> {
         entities: out,
     })
 }
+/// Paths of uploaded (non-text) files in a joined project.
+pub(super) fn uploads(project: &Value) -> Result<Vec<String>> {
+    Ok(tree(project)?
+        .entities
+        .into_iter()
+        .filter(|e| e.kind == "file")
+        .map(|e| e.path)
+        .collect())
+}
 impl Tree {
     fn at(&self, path: &str) -> Option<&Entity> {
         self.entities.iter().find(|row| row.path == path)

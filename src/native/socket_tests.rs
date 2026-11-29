@@ -38,6 +38,7 @@ struct State {
     mode: Mode,
     tracking: bool,
     doc_type: Option<&'static str>,
+    uploads: Vec<Value>,
 }
 struct World {
     origin: String,
@@ -64,6 +65,7 @@ impl World {
             mode,
             tracking: true,
             doc_type: Some("sharejs-text-ot"),
+            uploads: vec![],
         }));
         let stopped = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (state.clone(), stopped.clone());
@@ -152,7 +154,7 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             let values = match event["name"].as_str().unwrap() {
                 "joinProject" => {
                     assert_eq!(event["args"][0]["project_id"], PROJECT);
-                    let project = json!({"_id":PROJECT,"features":{"trackChanges":s.tracking},"rootFolder":[{"_id":"777777777777777777777777","docs":[{"_id":DOC,"name":"main.tex"}],"folders":[],"fileRefs":[]} ]});
+                    let project = json!({"_id":PROJECT,"features":{"trackChanges":s.tracking},"rootFolder":[{"_id":"777777777777777777777777","docs":[{"_id":DOC,"name":"main.tex"}],"folders":[],"fileRefs":s.uploads} ]});
                     if s.mode == Mode::Normal {
                         ws.send(Message::text(format!("5:::{}",json!({"name":"joinProjectResponse","args":[{"project":project,"permissionsLevel":"readAndWrite"}]})))).unwrap();
                         continue;
@@ -484,4 +486,43 @@ fn joined_documents_follow_the_overleaf_reply() {
     world.state.lock().unwrap().doc_type = Some("history-ot");
     assert!(format!("{:#}", read().unwrap_err()).contains("unsupported native document type \"history-ot\""));
     assert_eq!(world.state.lock().unwrap().writes, 0);
+}
+#[test]
+fn checks_run_on_the_live_text_without_writing() {
+    let world = World::new(Mode::Normal);
+    {
+        let mut s = world.state.lock().unwrap();
+        s.text = "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:none} and \\cite{absent}.\n\\includegraphics{plot}\\includegraphics{lost}\n\\end{document}".into();
+        s.uploads = vec![json!({"_id":"888888888888888888888888","name":"plot.pdf"})];
+    }
+    let check = world.call("native_check", json!({"project_id":PROJECT})).unwrap();
+    assert_eq!(check["main"], "main.tex");
+    assert_eq!(check["documents"], json!([{"path":"main.tex","version":95}]));
+    let report = check["report"].as_str().unwrap();
+    for expected in [
+        "undefined \\ref (1)",
+        "sec:none",
+        "absent",
+        "missing graphics (1)",
+        "lost",
+        "pending Track Changes: main.tex 1",
+    ] {
+        assert!(report.contains(expected), "{expected} in {report}");
+    }
+    assert!(!report.contains("plot"), "{report}");
+    let outline = world
+        .call("native_outline", json!({"project_id":PROJECT,"path":"main.tex"}))
+        .unwrap();
+    assert!(outline["report"].as_str().unwrap().contains("Intro"));
+    assert!(
+        world
+            .call("native_check", json!({"project_id":PROJECT,"path":"other.tex"}))
+            .is_err()
+    );
+    assert_eq!(native_operation("native_check").as_deref(), Some("read_file"));
+    assert_eq!(native_operation("native_outline").as_deref(), Some("read_file"));
+    assert!(!native_operations().iter().any(|op| op == "check" || op == "outline"));
+    let state = world.state.lock().unwrap();
+    assert_eq!((state.writes, state.posts), (0, 0));
+    assert_eq!(state.changes.len(), 1);
 }
