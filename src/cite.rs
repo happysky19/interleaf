@@ -4,6 +4,7 @@ use crate::text::{group, head, re};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::Duration;
 
 const API: &str = "https://api.adsabs.harvard.edu/v1";
@@ -20,6 +21,18 @@ impl Entry {
     pub fn get(&self, field: &str) -> &str {
         self.fields.get(field).map_or("", |v| v.as_str())
     }
+}
+
+/// Entries of the .bib files the document names, read from under `root`; absent files are skipped.
+pub fn entries(root: &Path, doc: &crate::tex::Doc) -> Result<Vec<Entry>> {
+    let mut all = vec![];
+    for b in crate::tex::bib_files(doc) {
+        let f = crate::text::project_path(root, Path::new(&b))?;
+        if f.is_file() {
+            all.extend(parse_bib(&crate::text::read(&f)?));
+        }
+    }
+    Ok(all)
 }
 
 pub fn parse_bib(text: &str) -> Vec<Entry> {

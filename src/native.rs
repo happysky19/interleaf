@@ -1,4 +1,5 @@
 mod build;
+mod checks;
 mod cloud;
 mod edits;
 mod files;
@@ -305,6 +306,7 @@ impl NativeSession {
             | "native_accept_changes"
             | "native_reject_changes" => manage::call(&mut client, self, name, args)?,
             "native_compile_local" => build::compile(&mut client, self, args)?,
+            "native_check" | "native_outline" => checks::call(&mut client, self, name, args)?,
             "native_list_comments" => {
                 let threads = client.threads()?;
                 client.list(args, &threads)?
@@ -372,6 +374,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     result.extend(edits::definitions());
     result.extend(manage::definitions());
     result.extend(cloud::definitions());
+    result.extend(checks::definitions());
     result
 }
 
@@ -386,13 +389,16 @@ fn granularity_schema() -> Value {
     json!({"type":"string","enum":["auto","word","sentence","paragraph"],"default":"auto",
         "description":"How the edit is marked; pick from the request. paragraph: each changed paragraph replaced whole, for \"rewrite\" or \"redraft\". sentence: each changed sentence replaced whole, for \"rephrase\", \"reword\" or \"tighten\". word: only the changed words, for \"polish\", \"proofread\" or \"fix grammar\". A level the request names wins; never mark more than the text the request asks to change. auto (default, when the request gives no hint): words, with a mostly rewritten sentence as one change."})
 }
+/// Helpers that only read live text, so they run under the read_file capability.
+const READ_HELPERS: [&str; 3] = ["native_compile_local", "native_check", "native_outline"];
+
 /// Canonical capabilities, independent of helper aliases.
 pub fn native_operations() -> Vec<String> {
     definitions()
         .into_iter()
         .filter_map(|d| {
             let name = d["name"].as_str()?;
-            (!matches!(name, "native_suggest_edit" | "native_compile_local"))
+            (!READ_HELPERS.contains(&name) && name != "native_suggest_edit")
                 .then(|| name.trim_start_matches("native_").to_owned())
         })
         .collect()
@@ -402,7 +408,7 @@ pub fn native_operations() -> Vec<String> {
 pub fn native_operation(name: &str) -> Option<String> {
     let op = match name {
         "native_suggest_edit" => "find_and_replace",
-        "native_compile_local" => "read_file",
+        n if READ_HELPERS.contains(&n) => "read_file",
         n => n.strip_prefix("native_")?,
     };
     native_operations().iter().any(|n| n == op).then(|| op.to_owned())
