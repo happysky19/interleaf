@@ -1,20 +1,17 @@
 //! The Git-mode paper checks, run on a versioned snapshot of the live native text.
 use super::{Client, NativeSession, build, edits, files};
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use serde_json::{Map, Value, json};
 use std::{fs, path::Path};
 
-const LIMITATIONS: [&str; 2] = [
-    "Uploaded files such as figures are checked by name only.",
-    "Project lint and journal settings come from the call, not from an interleaf project file.",
-];
+const LIMITATIONS: [&str; 1] = ["Uploaded files such as figures are checked by name only."];
 
 pub(super) fn definitions() -> Vec<Value> {
     let project = json!({"type":"string","pattern":"^[0-9a-f]{24}$"});
     let path = json!({"type":"string","minLength":1,"description":"Main .tex document; found from \\documentclass when omitted"});
     [
-        ("native_check", "Check the live text as Git-mode check does: refs, citations against the .bib, graphics, environments, TODOs, wording (claims, machine-like phrasing), journal limits and pending Track Changes. Reports document versions; edits nothing.",
-            json!({"project_id":project,"path":path,"journal":{"type":"string","description":"Journal whose length limits to report"}})),
+        ("native_check", "Check the live text as Git-mode check does: refs, citations against the .bib, graphics, environments, TODOs, wording (claims, machine-like phrasing), journal limits and pending Track Changes, with the project's interleaf.toml. Reports document versions; edits nothing.",
+            json!({"project_id":project,"path":path,"journal":{"type":"string","description":"Journal whose length limits to report; overrides interleaf.toml"}})),
         ("native_outline", "Sections of the live text with numbers, word counts and file:line; floats; labelled equations. Reports document versions.",
             json!({"project_id":project,"path":path})),
     ].into_iter().map(|(name,description,properties)|json!({
@@ -29,7 +26,7 @@ pub(super) fn call(
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<Value> {
-    let snapshot = build::capture(client)?;
+    let snapshot = build::snapshot(client)?;
     let scratch = tempfile::tempdir_in(build::build_root(session, &client.project)?)?;
     let root = scratch.path();
     build::overlay(root, &snapshot)?;
@@ -40,6 +37,15 @@ pub(super) fn call(
             fs::write(target, b"")?;
         }
     }
+    let mut settings: crate::config::Settings = match snapshot.docs.get(crate::config::PROJECT_FILE) {
+        Some(file) => {
+            toml::from_str(&file.text).map_err(|e| anyhow!("{} in the project: {e}", crate::config::PROJECT_FILE))?
+        }
+        None => Default::default(),
+    };
+    if let Some(journal) = args.get("journal").and_then(Value::as_str) {
+        settings.journal = Some(journal.into());
+    }
     let main = match args.get("path").and_then(Value::as_str) {
         Some(path) => {
             edits::path(path)?;
@@ -49,10 +55,17 @@ pub(super) fn call(
             );
             path.to_owned()
         }
-        None => crate::tex::find_main(root, None)?,
+        None => {
+            let main = crate::tex::find_main(root, settings.main.as_deref())?;
+            crate::text::project_path(root, Path::new(&main))?;
+            main
+        }
     };
     let doc = crate::tex::Doc::new(root, &main)?;
     let mut limitations: Vec<String> = LIMITATIONS.map(String::from).to_vec();
+    if snapshot.concurrent {
+        limitations.push("The project changed while it was read; each document matches its listed version.".into());
+    }
     let report = if name == "native_outline" {
         crate::tex::outline(&doc)
     } else {
@@ -63,10 +76,6 @@ pub(super) fn call(
                 limitations.push(format!("{bib} is an uploaded file; its entries were not read."));
             }
         }
-        let settings = crate::config::Settings {
-            journal: args.get("journal").and_then(Value::as_str).map(String::from),
-            ..Default::default()
-        };
         let mut out = crate::rules::findings(root, &doc, &settings)?;
         let pending: Vec<_> = snapshot
             .pending
@@ -89,7 +98,7 @@ pub(super) fn call(
         .map(|(path, d)| json!({"path":path,"version":d.version}))
         .collect();
     Ok(json!({
-        "project_id":client.project,"main":main,"documents":documents,
+        "project_id":client.project,"main":main,"documents":documents,"concurrent_changes":snapshot.concurrent,
         "report":crate::text::head(&report, 64000),"limitations":limitations
     }))
 }

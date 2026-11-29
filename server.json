@@ -7,12 +7,12 @@
     "url": "https://github.com/happysky19/interleaf",
     "source": "github"
   },
-  "version": "0.5.5",
+  "version": "0.5.6",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "interleaf",
-      "version": "0.5.5",
+      "version": "0.5.6",
       "transport": {
         "type": "stdio"
       },

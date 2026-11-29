@@ -26,6 +26,8 @@ enum Mode {
     CommentRace,
     NoMessage,
     IdlessMessage,
+    /// A collaborator edits the document while it is being joined.
+    Typing,
 }
 struct State {
     text: String,
@@ -39,6 +41,8 @@ struct State {
     tracking: bool,
     doc_type: Option<&'static str>,
     uploads: Vec<Value>,
+    /// Further text documents: id, name, text.
+    extra: Vec<(&'static str, &'static str, &'static str)>,
 }
 struct World {
     origin: String,
@@ -66,6 +70,7 @@ impl World {
             tracking: true,
             doc_type: Some("sharejs-text-ot"),
             uploads: vec![],
+            extra: vec![],
         }));
         let stopped = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (state.clone(), stopped.clone());
@@ -154,15 +159,26 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             let values = match event["name"].as_str().unwrap() {
                 "joinProject" => {
                     assert_eq!(event["args"][0]["project_id"], PROJECT);
-                    let project = json!({"_id":PROJECT,"features":{"trackChanges":s.tracking},"rootFolder":[{"_id":"777777777777777777777777","docs":[{"_id":DOC,"name":"main.tex"}],"folders":[],"fileRefs":s.uploads} ]});
+                    let project = json!({"_id":PROJECT,"features":{"trackChanges":s.tracking},"rootFolder":[{"_id":"777777777777777777777777","docs":std::iter::once(json!({"_id":DOC,"name":"main.tex"})).chain(s.extra.iter().map(|(id, name, _)| json!({"_id":id,"name":name}))).collect::<Vec<_>>(),"folders":[],"fileRefs":s.uploads} ]});
                     if s.mode == Mode::Normal {
                         ws.send(Message::text(format!("5:::{}",json!({"name":"joinProjectResponse","args":[{"project":project,"permissionsLevel":"readAndWrite"}]})))).unwrap();
                         continue;
                     }
                     json!([null, project, "readAndWrite", 2])
                 }
+                "joinDoc" if event["args"][0] != DOC => {
+                    let (_, _, text) = s.extra.iter().find(|(id, ..)| event["args"][0] == *id).unwrap();
+                    let lines: Vec<_> = text.split('\n').map(packed).collect();
+                    json!([null, lines, 1, [], {"changes":[],"comments":[]}, "sharejs-text-ot"])
+                }
                 "joinDoc" => {
-                    assert_eq!(event["args"][0], DOC);
+                    if s.mode == Mode::Typing {
+                        ws.send(Message::text(format!(
+                            "5:::{}",
+                            json!({"name":"otUpdateApplied","args":[{"doc":DOC,"op":[{"p":0,"i":"%"}]}]})
+                        )))
+                        .unwrap();
+                    }
                     // Unlike HTTP ranges, joinDoc packs lines and range text.
                     let mut ranges = json!({"changes":s.changes,"comments":s.comments});
                     for (key, field) in [("changes", "i"), ("changes", "d"), ("comments", "c")] {
@@ -525,4 +541,43 @@ fn checks_run_on_the_live_text_without_writing() {
     let state = world.state.lock().unwrap();
     assert_eq!((state.writes, state.posts), (0, 0));
     assert_eq!(state.changes.len(), 1);
+}
+#[test]
+fn checks_follow_interleaf_toml_and_tolerate_concurrent_edits() {
+    let world = World::new(Mode::Typing);
+    {
+        let mut s = world.state.lock().unwrap();
+        s.text = "\\documentclass{article}\n\\begin{document}\nThis is clearly new.\n\\end{document}".into();
+        s.extra = vec![
+            (
+                "999999999999999999999999",
+                "interleaf.toml",
+                "[lint]\nignore = ['\\bclearly\\b']\nextra = ['\\bnew\\b']",
+            ),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "letter.tex",
+                "\\documentclass{letter}\n\\begin{document}\nHi\n\\end{document}",
+            ),
+        ];
+    }
+    let check = world
+        .call(
+            "native_check",
+            json!({"project_id":PROJECT,"path":"main.tex","journal":"apjl"}),
+        )
+        .unwrap();
+    let report = check["report"].as_str().unwrap();
+    assert!(report.contains("'new'  (project rule)"), "{report}");
+    assert!(!report.contains("clearly"), "{report}");
+    assert!(report.contains("ApJ Letters"), "{report}");
+    assert_eq!(check["concurrent_changes"], true);
+    assert!(check["limitations"].to_string().contains("changed while it was read"));
+    assert_eq!(check["documents"].as_array().unwrap().len(), 3);
+    let outline = world.call("native_outline", json!({"project_id":PROJECT})).unwrap();
+    assert_eq!(outline["main"], "main.tex");
+    let build = world.call("native_compile_local", json!({"project_id":PROJECT,"path":"main.tex"}));
+    assert!(format!("{:#}", build.unwrap_err()).contains("changed during text snapshot"));
+    let state = world.state.lock().unwrap();
+    assert_eq!((state.writes, state.posts), (0, 0));
 }
