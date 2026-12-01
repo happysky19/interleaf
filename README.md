@@ -11,8 +11,11 @@ or self-hosted) or in any git repository, such as GitHub or GitLab. One binary, 
   or reject suggestions by hand or with `resolve`. Works with AASTeX, AGU and plain article classes.
 - **Sync with people editing at the same time.** Edits on adjacent lines merge. A real clash
   changes nothing and shows both versions. Push never forces.
-- **Checks for agent-written text.** `cite_check` verifies every cited reference against NASA ADS
-  (missing, wrong DOI, wrong year, preprint since published). `check` flags unsupported claims and
+- **Checks for agent-written text.** `cite_check` verifies every cited reference against Crossref,
+  DataCite, doi.org and arXiv without a key, and against NASA ADS for the rest when its token is set
+  (missing, another work under the DOI, wrong year, volume or pages, retraction notices, preprint
+  since published, a key used twice). `cite_context` pairs each citing sentence with the abstract
+  of the cited work, so that support is judged from its text. `check` flags unsupported claims and
   machine-like phrasing, besides refs, labels, graphics and journal limits (AAS, AGU, PNAS, Nature,
   Science).
 - **Numbers and figures with their source.** `number_set` writes a value from a JSON result file
@@ -40,8 +43,8 @@ Overleaf Git projects need Overleaf's Git integration. For editor services witho
 3. Tokens, in the environment or the system keychain:
    - `OVERLEAF_GIT_TOKEN`: Overleaf, Account Settings → Git Integration → Generate token. Not needed
      for GitHub or GitLab, which use your normal git login.
-   - `ADS_TOKEN` (for `cite_check` and `cite_add`): <https://ui.adsabs.harvard.edu> → Account →
-     Settings → API Token.
+   - `ADS_TOKEN` (for `cite_add`; optional for `cite_check`, which asks ADS only about entries the
+     open databases lack): <https://ui.adsabs.harvard.edu> → Account → Settings → API Token.
    ```bash
    security add-generic-password -U -a "$USER" -s overleaf-git-token -w     # macOS
    security add-generic-password -U -a "$USER" -s ads-api-token -w
@@ -99,7 +102,7 @@ limits are in `src/rules.toml`.
 | `status`, `pull`, `push`, `history` | sync; `push` dry-runs by default and returns the diff |
 | `outline`, `read_section` | document map with word counts; one section's source |
 | `check`, `compile` | consistency, wording, journal limits, pending suggestions; local build with errors at file:line |
-| `cite_check`, `cite_add` | ADS verification; add a reference by DOI, arXiv id, bibcode or ADS query |
+| `cite_check`, `cite_context`, `cite_add` | verify cited entries against Crossref, DataCite, doi.org, arXiv and ADS; citing sentences with the abstracts of the cited works; add a reference from ADS by DOI, arXiv id, bibcode or query |
 | `number_set`, `numbers` | values from result files, and which have gone stale |
 | `add_figure`, `figures` | figures from local files, and which have been regenerated |
 | `suggestions`, `resolve` | list pending suggestions; accept or reject them by author, file or line range |
@@ -171,11 +174,16 @@ The names below include the `native_` prefix used by the Rust MCP server.
 | Cloud build (3) | `native_compile`, `native_read_log`, `native_label_pages` | Request an Overleaf cloud build, inspect its log and locate labels |
 | Native history (2) | `native_list_history`, `native_diff_file` | Inspect Overleaf history and file differences |
 
-The four helpers are `native_suggest_edit`, the pending-only exact
+The six helpers are `native_suggest_edit`, the pending-only exact
 replacement alias; `native_compile_local`, a local TeX build from a verified
-live-text snapshot and exported assets; and `native_check` and `native_outline`,
+live-text snapshot and exported assets; `native_check` and `native_outline`,
 the Git-mode `check` and `outline` run on a versioned snapshot of the live text,
-so a native-only session keeps them. They follow the project's `interleaf.toml`,
+so a native-only session keeps them; and `native_cite_check` and
+`native_cite_context`, the Git-mode `cite_check` and `cite_context` on the live
+text and its .bib files, uploads included. These two need no key, use a client
+of their own that never carries the Overleaf session, and send only DOIs, arXiv
+ids and, for a published entry with neither, its title, first author, year and
+journal (`titles=false` sends none). The checks follow the project's `interleaf.toml`,
 and an edit by someone else during the read is reported, not refused. The
 read-only helpers need only the `read_file` capability. `native_compile` uses Overleaf's cloud
 compiler; it is not the local snapshot helper. Local compilation needs TeX Live

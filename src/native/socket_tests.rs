@@ -43,6 +43,8 @@ struct State {
     uploads: Vec<Value>,
     /// Further text documents: id, name, text.
     extra: Vec<(&'static str, &'static str, &'static str)>,
+    /// What any uploaded file downloads as.
+    upload_text: &'static str,
 }
 struct World {
     origin: String,
@@ -71,6 +73,7 @@ impl World {
             doc_type: Some("sharejs-text-ot"),
             uploads: vec![],
             extra: vec![],
+            upload_text: "",
         }));
         let stopped = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (state.clone(), stopped.clone());
@@ -332,6 +335,8 @@ fn connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             "fixture:60:60:websocket".into(),
             "Set-Cookie: GCLB=fixture-sticky; Path=/\r\n",
         )
+    } else if path.starts_with(&format!("/project/{PROJECT}/file/")) {
+        ("application/octet-stream", s.upload_text.to_owned(), "")
     } else if path.ends_with("/threads") {
         ("application/json", Value::Object(s.threads.clone()).to_string(), "")
     } else if path.ends_with("/ranges") {
@@ -503,6 +508,37 @@ fn joined_documents_follow_the_overleaf_reply() {
     assert!(format!("{:#}", read().unwrap_err()).contains("unsupported native document type \"history-ot\""));
     assert_eq!(world.state.lock().unwrap().writes, 0);
 }
+/// The rule a host's discovery check applies: the 33 capabilities stay fixed and each helper maps to one.
+#[test]
+fn every_native_tool_maps_to_one_of_the_33_capabilities() {
+    let names: Vec<String> = definitions()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_owned())
+        .collect();
+    let operations = native_operations();
+    assert_eq!(operations.len(), 33);
+    assert_eq!(
+        names.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        names.len()
+    );
+    assert!(names.iter().all(|name| native_operation(name).is_some()));
+    assert!(operations.iter().all(|op| names.contains(&format!("native_{op}"))));
+    let helpers: Vec<&String> = names
+        .iter()
+        .filter(|name| !operations.contains(&name.trim_start_matches("native_").to_owned()))
+        .collect();
+    assert_eq!(
+        helpers,
+        [
+            "native_compile_local",
+            "native_suggest_edit",
+            "native_check",
+            "native_outline",
+            "native_cite_check",
+            "native_cite_context"
+        ]
+    );
+}
 #[test]
 fn checks_run_on_the_live_text_without_writing() {
     let world = World::new(Mode::Normal);
@@ -541,6 +577,65 @@ fn checks_run_on_the_live_text_without_writing() {
     let state = world.state.lock().unwrap();
     assert_eq!((state.writes, state.posts), (0, 0));
     assert_eq!(state.changes.len(), 1);
+}
+#[test]
+fn the_reference_check_reads_cited_entries_from_text_and_uploaded_bib_files() {
+    let world = World::new(Mode::Normal);
+    {
+        let mut s = world.state.lock().unwrap();
+        s.text = "\\documentclass{article}\n\\begin{document}\nSee \\cite{Mine2026,Draft2026}.\n\\bibliography{refs,big}\n\\end{document}".into();
+        s.extra = vec![(
+            "999999999999999999999999",
+            "refs.bib",
+            "@article{Mine2026, author={Me, A.}, title={Work in progress}, journal={Icarus, submitted}, year={2026}}\n@article{Unused, title={Never cited}, doi={10.1000/unused}}",
+        )];
+        s.uploads = vec![json!({"_id":"888888888888888888888888","name":"big.bib"})];
+        // A large uploaded library: read whole, and only its cited entry is looked at.
+        let library: String = (0..4000)
+            .map(|n| format!("@article{{Filler{n}, author={{Author, A.}}, title={{Filler work number {n}}}, journal={{Journal}}, year={{2001}}, volume={{{n}}}, pages={{1--9}}, doi={{10.1000/filler.{n}}}}}\n"))
+            .chain(["@article{Draft2026, author={Me, A.}, title={Second draft}, note={in preparation}}".to_owned()])
+            .collect();
+        assert!(library.len() > 500_000);
+        s.upload_text = Box::leak(library.into_boxed_str());
+    }
+    // Both cited entries are marked unpublished, so nothing is sent to a database.
+    let check = world.call("native_cite_check", json!({"project_id":PROJECT})).unwrap();
+    let report = check["report"].as_str().unwrap();
+    assert!(
+        report.starts_with("2 entries against Crossref, DataCite, doi.org and arXiv: 0 agree, 0 with findings, 0 not found, 2 not checked"),
+        "{report}"
+    );
+    for key in ["Mine2026", "Draft2026"] {
+        assert!(
+            report.contains(&format!("{key}: not checked: marked as unpublished; nothing was sent")),
+            "{report}"
+        );
+    }
+    assert!(!report.contains("Unused"), "{report}");
+    assert!(check["limitations"].to_string().contains("may still exist"));
+    assert_eq!(check["documents"].as_array().unwrap().len(), 2);
+    let context = world
+        .call("native_cite_context", json!({"project_id":PROJECT}))
+        .unwrap();
+    let shown = context["report"].as_str().unwrap();
+    assert!(
+        shown.starts_with("1 citing sentences in the document; 2 works cited\n[1] main.tex:3  Mine2026, Draft2026\n    See \\cite{Mine2026,Draft2026}."),
+        "{shown}"
+    );
+    assert_eq!(
+        shown
+            .matches("not checked: marked as unpublished; nothing was sent")
+            .count(),
+        2,
+        "{shown}"
+    );
+    assert_eq!(context["documents"].as_array().unwrap().len(), 2);
+    for helper in ["native_cite_check", "native_cite_context"] {
+        assert_eq!(native_operation(helper).as_deref(), Some("read_file"));
+    }
+    assert!(!native_operations().iter().any(|op| op.starts_with("cite_")));
+    let state = world.state.lock().unwrap();
+    assert_eq!((state.writes, state.posts), (0, 0));
 }
 #[test]
 fn checks_follow_interleaf_toml_and_tolerate_concurrent_edits() {

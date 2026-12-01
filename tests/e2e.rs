@@ -254,7 +254,7 @@ fn group_workflow() {
             .as_array()
             .unwrap()
             .len(),
-        17
+        18
     );
 
     // reading

@@ -11,6 +11,7 @@ const API: &str = "https://api.adsabs.harvard.edu/v1";
 const FIELDS: &str = "bibcode,doi,title,author,year,pub,doctype,identifier";
 
 /// A .bib entry: type, key, lower-case fields.
+#[derive(Clone)]
 pub struct Entry {
     pub kind: String,
     pub key: String,
@@ -20,6 +21,14 @@ pub struct Entry {
 impl Entry {
     pub fn get(&self, field: &str) -> &str {
         self.fields.get(field).map_or("", |v| v.as_str())
+    }
+
+    /// The entry with one field replaced.
+    #[cfg(test)]
+    pub(crate) fn with(&self, field: &str, value: &str) -> Entry {
+        let mut entry = self.clone();
+        entry.fields.insert(field.into(), value.into());
+        entry
     }
 }
 
@@ -47,7 +56,7 @@ pub fn parse_bib(text: &str) -> Vec<Entry> {
         let (key, body) = text[inner].split_once(',').unwrap_or((&text[open + 1..], ""));
         let mut fields = HashMap::new();
         let mut pos = 0;
-        while let Some(f) = re!(r"^[\s,]*(\w+)\s*=\s*").captures(&body[pos..]) {
+        while let Some(f) = re!(r"^[\s,]*([\w:.+-]+)\s*=\s*").captures(&body[pos..]) {
             let v = pos + f.get(0).unwrap().end();
             let Some(first) = body[v..].chars().next() else { break };
             let (val, next) = match first {
@@ -56,7 +65,16 @@ pub fn parse_bib(text: &str) -> Vec<Entry> {
                     None => (&body[v + 1..], body.len()),
                 },
                 '"' => {
-                    let k = body[v + 1..].find('"').map_or(body.len(), |k| v + 1 + k);
+                    // The closing quote stands outside braces: "M{\"u}ller".
+                    let mut depth = 0i32;
+                    let close = |(_, c): &(usize, char)| {
+                        depth += (*c == '{') as i32 - (*c == '}') as i32;
+                        *c == '"' && depth <= 0
+                    };
+                    let k = body[v + 1..]
+                        .char_indices()
+                        .find(close)
+                        .map_or(body.len(), |(k, _)| v + 1 + k);
                     (&body[v + 1..k], (k + 1).min(body.len()))
                 }
                 _ => {
@@ -78,17 +96,43 @@ pub fn parse_bib(text: &str) -> Vec<Entry> {
     out
 }
 
-fn plain(s: &str) -> String {
-    let s = re!(r"\\[a-zA-Z]+\s*|[{}$\\]").replace_all(s, " ").to_lowercase();
-    re!(r"[^a-z0-9]+")
+/// A letter with a diacritic, as the plain letters a database may give instead.
+fn fold(c: char) -> Option<&'static str> {
+    const PLAIN: &str = "àáâãäåāăą a çćĉċč c ďđð d èéêëēĕėęě e ĝğġģ g ĥħ h ìíîïĩīĭįı i ĵ j ķ k ĺļľŀł l ñńņň n òóôõöøōŏő o ŕŗř r śŝşšș s ţťŧț t ùúûüũūŭůűų u ŵ w ýÿŷ y źżž z ß ss æ ae œ oe þ th";
+    let mut parts = PLAIN.split(' ');
+    std::iter::from_fn(|| Some((parts.next()?, parts.next()?)))
+        .find(|(from, _)| from.contains(c))
+        .map(|(_, to)| to)
+}
+
+/// Lower-case words without markup; LaTeX accents and accented letters become the plain letter.
+pub(crate) fn plain(s: &str) -> String {
+    let s = re!(r#"\\[`'^"~=.]\s*\{?\s*\\?([A-Za-z])\s*\}?|\\[cvHuktbdr]\s*\{\s*\\?([A-Za-z])\s*\}"#)
+        .replace_all(s, "$1$2");
+    let s = re!(r"\\(ss|ae|oe|aa|AE|OE|AA|[oOlLij])\b\s*").replace_all(&s, |c: &regex::Captures| {
+        let name = c[1].to_lowercase();
+        if name == "aa" { "a".to_owned() } else { name }
+    });
+    let s = re!(r"\\[a-zA-Z]+\s*|[$\\]")
         .replace_all(&s, " ")
+        .replace(['{', '}'], "")
+        .to_lowercase();
+    let mut folded = String::with_capacity(s.len());
+    for c in s.chars() {
+        match fold(c) {
+            Some(letters) => folded.push_str(letters),
+            None => folded.push(c),
+        }
+    }
+    re!(r"[^a-z0-9]+")
+        .replace_all(&folded, " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 /// Share of the shorter title's words found in the other (shortened titles still match).
-fn same_title(a: &str, b: &str) -> f64 {
+pub(crate) fn same_title(a: &str, b: &str) -> f64 {
     let (pa, pb) = (plain(a), plain(b));
     let x: std::collections::HashSet<&str> = pa.split(' ').filter(|w| !w.is_empty()).collect();
     let y: std::collections::HashSet<&str> = pb.split(' ').filter(|w| !w.is_empty()).collect();
@@ -98,7 +142,7 @@ fn same_title(a: &str, b: &str) -> f64 {
     x.intersection(&y).count() as f64 / x.len().min(y.len()) as f64
 }
 
-fn surname(author: &str) -> String {
+pub(crate) fn surname(author: &str) -> String {
     let first = re!(r"\s+and\s+").split(author).next().unwrap_or("");
     let name = match first.split_once(',') {
         Some((last, _)) => last,
@@ -139,7 +183,7 @@ fn s<'a>(d: &'a Value, field: &str) -> &'a str {
     }
 }
 
-fn arxiv_id(e: &Entry) -> Option<String> {
+pub(crate) fn arxiv_id(e: &Entry) -> Option<String> {
     let re = re!(r"(?i)(?:arXiv:)?(\d{4}\.\d{4,5}|[a-z\-]+/\d{7})(?:v\d+)?$");
     ["eprint", "arxiv", "journal", "note"]
         .iter()
@@ -392,6 +436,20 @@ mod tests {
         assert_eq!((e[1].key.as_str(), e[1].get("year")), ("Jones2021", "2021"));
         assert_eq!((e[2].get("author"), e[2].get("year")), ("Nobody, A.", "2099"));
         assert_eq!(surname(e[1].get("author")), "jones");
+    }
+
+    #[test]
+    fn accents_and_braces_do_not_split_a_word() {
+        assert_eq!(plain("Molli{\\`e}re"), "molliere");
+        assert_eq!(surname("Hern{\\'a}ndez, J. and Other, A."), "hernandez");
+        assert_eq!(
+            plain("Ro\\.zek / Rożek / M{\\\"u}ller / Stra{\\ss}e / {\\O}rsted"),
+            "rozek rozek muller strasse orsted"
+        );
+        assert_eq!(
+            plain("{G}lobal {C}irculation \\emph{Model} of $\\tau$ Ceti"),
+            "global circulation model of ceti"
+        );
     }
 
     #[test]
