@@ -115,6 +115,13 @@ pub(super) fn uploads(project: &Value) -> Result<Vec<String>> {
         .map(|e| e.path)
         .collect())
 }
+/// The bytes of one uploaded file by project path; None when the path is not an uploaded file.
+pub(super) fn upload(client: &mut Client, project: &Value, path: &str) -> Result<Option<Vec<u8>>> {
+    match tree(project)?.at(path) {
+        Some(entity) if entity.kind == "file" => binary(client, entity).map(Some),
+        _ => Ok(None),
+    }
+}
 impl Tree {
     fn at(&self, path: &str) -> Option<&Entity> {
         self.entities.iter().find(|row| row.path == path)

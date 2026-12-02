@@ -170,7 +170,9 @@ impl Doc {
         }
         let src = read(&self.root.join(rel))?;
         for (i, line) in src.lines().enumerate() {
-            let (n, code) = (i + 1, strip_comment(line));
+            // A line that holds only a comment ends no paragraph; keep its sign so it does not read as blank.
+            let code = Some(strip_comment(line)).filter(|c| !c.trim().is_empty() || line.trim().is_empty());
+            let (n, code) = (i + 1, code.unwrap_or("%"));
             let Some(c) = input().captures(code) else {
                 self.lines.push(Line {
                     file: rel.into(),
@@ -220,7 +222,8 @@ impl Doc {
     pub fn sections(&self) -> Vec<Section> {
         let mut secs: Vec<Section> = vec![];
         let mut count = [0usize; 7];
-        let appendix = self.text.find("\\appendix");
+        let appendix = re!(r"\\appendix\b").find(&self.text).map(|m| m.start());
+        let mut lettered = false;
         for c in sec().captures_iter(&self.text) {
             let m = c.get(0).unwrap();
             let (title, end) = self.braced(m.end() - 1);
@@ -228,6 +231,10 @@ impl Doc {
             let mut num = String::new();
             if c[2].is_empty() && lvl >= 1 {
                 let l = lvl as usize;
+                // \appendix starts the lettering again at A.
+                if appendix.is_some_and(|a| a < m.start()) && !std::mem::replace(&mut lettered, true) {
+                    count.fill(0);
+                }
                 count[l] += 1;
                 count[l + 1..].fill(0);
                 let mut parts: Vec<String> = count[1..=l].iter().map(|n| n.to_string()).collect();
@@ -341,14 +348,17 @@ pub fn outline(doc: &Doc) -> String {
     out.join("\n")
 }
 
+/// The section a query names: by number or label, else by part of its title.
+pub fn find_section<'a>(secs: &'a [Section], query: &str) -> Option<&'a Section> {
+    let (q, ql) = (query.trim(), query.trim().to_lowercase());
+    secs.iter()
+        .find(|s| s.num == q || s.label.as_deref().is_some_and(|l| l.to_lowercase() == ql))
+        .or_else(|| secs.iter().find(|s| s.title.to_lowercase().contains(&ql)))
+}
+
 pub fn section_source(doc: &Doc, query: &str) -> Result<String> {
     let secs = doc.sections();
-    let (q, ql) = (query.trim(), query.trim().to_lowercase());
-    let found = secs
-        .iter()
-        .find(|s| s.num == q || s.label.as_deref().is_some_and(|l| l.to_lowercase() == ql))
-        .or_else(|| secs.iter().find(|s| s.title.to_lowercase().contains(&ql)));
-    let Some(s) = found else {
+    let Some(s) = find_section(&secs, query) else {
         let all: Vec<String> = secs.iter().map(|t| format!("{} {}", t.num, t.title)).collect();
         return Ok(format!("no match; sections: {}", all.join("; ")));
     };
@@ -407,13 +417,18 @@ fn keys_in(doc: &Doc, re: &Regex) -> Keys {
     )
 }
 
-pub fn cites(doc: &Doc) -> Keys {
-    let re = re!(r"\\(?:no)?[cC]ite([a-zA-Z]*)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}");
-    let found = re
+/// Every citation command: where it stands in the text and the key list it names.
+pub fn cite_spans(doc: &Doc) -> Vec<(std::ops::Range<usize>, &str)> {
+    // natbib and biblatex commands; \citeauthoryear and the like belong to a hand-made reference list.
+    re!(r"\\(?:no|[Pp]aren|[Tt]ext|[Aa]uto|[Ff]oot|[Ss]uper|[Ff]ull|[Ss]mart|online)?[cC]ite([a-zA-Z]*)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
         .captures_iter(&doc.text)
-        .filter(|c| !c[1].starts_with("text"))
-        .map(|c| (c.get(0).unwrap().start(), c.get(2).unwrap().as_str()));
-    collect(doc, found)
+        .filter(|c| !["text", "authoryear", "name", "style"].iter().any(|not| c[1].starts_with(not)))
+        .map(|c| (c.get(0).unwrap().range(), c.get(2).unwrap().as_str()))
+        .collect()
+}
+
+pub fn cites(doc: &Doc) -> Keys {
+    collect(doc, cite_spans(doc).into_iter().map(|(at, keys)| (at.start, keys)))
 }
 
 pub fn bib_files(doc: &Doc) -> Vec<String> {

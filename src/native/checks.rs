@@ -14,6 +14,10 @@ pub(super) fn definitions() -> Vec<Value> {
             json!({"project_id":project,"path":path,"journal":{"type":"string","description":"Journal whose length limits to report; overrides interleaf.toml"}})),
         ("native_outline", "Sections of the live text with numbers, word counts and file:line; floats; labelled equations. Reports document versions.",
             json!({"project_id":project,"path":path})),
+        ("native_cite_check", crate::refs::CHECK,
+            json!({"project_id":project,"path":path,"titles":{"type":"boolean","default":true},"keys":{"type":"string"}})),
+        ("native_cite_context", crate::refs::CONTEXT,
+            json!({"project_id":project,"path":path,"section":{"type":"string"},"keys":{"type":"string"},"titles":{"type":"boolean","default":true}})),
     ].into_iter().map(|(name,description,properties)|json!({
         "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":["project_id"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}
@@ -68,6 +72,28 @@ pub(super) fn call(
     }
     let report = if name == "native_outline" {
         crate::tex::outline(&doc)
+    } else if name != "native_check" {
+        // The references live in .bib files, which may be uploads.
+        for bib in crate::tex::bib_files(&doc) {
+            if !snapshot.docs.contains_key(&bib)
+                && let Some(bytes) = files::upload(client, &snapshot.project, &bib)?
+            {
+                fs::write(crate::text::project_path(root, Path::new(&bib))?, bytes)?;
+            }
+        }
+        limitations[0] = "Only public databases were asked; what they lack may still exist.".into();
+        let keys = crate::refs::keys(args.get("keys").and_then(Value::as_str));
+        let titles = args.get("titles").and_then(Value::as_bool).unwrap_or(true);
+        let net = crate::refs::Net::new();
+        if name == "native_cite_check" {
+            crate::refs::run(root, &doc, &keys, titles, &net)?.1.text()
+        } else {
+            let section = args
+                .get("section")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            crate::refs::context(&doc, &crate::cite::entries(root, &doc)?, &net, section, &keys, titles)
+        }
     } else {
         for bib in crate::tex::bib_files(&doc) {
             if !snapshot.docs.contains_key(&bib)

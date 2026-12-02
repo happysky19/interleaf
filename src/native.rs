@@ -306,7 +306,9 @@ impl NativeSession {
             | "native_accept_changes"
             | "native_reject_changes" => manage::call(&mut client, self, name, args)?,
             "native_compile_local" => build::compile(&mut client, self, args)?,
-            "native_check" | "native_outline" => checks::call(&mut client, self, name, args)?,
+            "native_check" | "native_outline" | "native_cite_check" | "native_cite_context" => {
+                checks::call(&mut client, self, name, args)?
+            }
             "native_list_comments" => {
                 let threads = client.threads()?;
                 client.list(args, &threads)?
@@ -390,7 +392,13 @@ fn granularity_schema() -> Value {
         "description":"How the edit is marked; pick from the request. paragraph: each changed paragraph replaced whole, for \"rewrite\" or \"redraft\". sentence: each changed sentence replaced whole, for \"rephrase\", \"reword\" or \"tighten\". word: only the changed words, for \"polish\", \"proofread\" or \"fix grammar\". A level the request names wins; never mark more than the text the request asks to change. auto (default, when the request gives no hint): words, with a mostly rewritten sentence as one change."})
 }
 /// Helpers that only read live text, so they run under the read_file capability.
-const READ_HELPERS: [&str; 3] = ["native_compile_local", "native_check", "native_outline"];
+const READ_HELPERS: [&str; 5] = [
+    "native_compile_local",
+    "native_check",
+    "native_outline",
+    "native_cite_check",
+    "native_cite_context",
+];
 
 /// Canonical capabilities, independent of helper aliases.
 pub fn native_operations() -> Vec<String> {
