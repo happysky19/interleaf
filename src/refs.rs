@@ -174,7 +174,7 @@ fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
 fn clean(text: &str) -> String {
     // Inline markup sits inside a word (SO<sub>2</sub>); other tags separate words.
     let inline = re!(
-        r"</?(?:sub|sup|i|b|em|strong|scp|tt|u|span|font|mml:[a-z]+|jats:(?:italic|bold|sub|sup|sc|monospace))\b[^>]*>"
+        r"(?i)</?(?:sub|sup|i|b|em|strong|scp|tt|u|span|font|mml:[a-z]+|jats:(?:italic|bold|sub|sup|sc|monospace))\b[^>]*>"
     );
     let text = inline.replace_all(text, "");
     let text = re!(r"</?[A-Za-z][^>]*>").replace_all(&text, " ");
@@ -475,7 +475,8 @@ fn record_pages(w: &Work) -> Vec<String> {
 }
 
 /// None when volume or first page rule the record out as the entry's work; else whether one of them
-/// confirms it. A first page of 1 is the numbering inside one article and says nothing.
+/// confirms it. A first page of 1 is the numbering inside one article and says nothing; a first page
+/// that agrees settles it, whatever volume the entry gives.
 fn fits(e: &Entry, w: &Work) -> Option<bool> {
     let (volume, theirs) = (e.get("volume").trim(), record_pages(w));
     let page = entry_page(e).filter(|p| page_number(p) && p != "1" && !theirs.is_empty());
@@ -483,7 +484,37 @@ fn fits(e: &Entry, w: &Work) -> Option<bool> {
         (!volume.is_empty()).then(|| same_volume(volume, &w.volume)),
         page.map(|p| theirs.contains(&p)),
     ];
-    (!agree.contains(&Some(false))).then(|| agree.contains(&Some(true)))
+    (agree[1] == Some(true) || !agree.contains(&Some(false))).then(|| agree.contains(&Some(true)))
+}
+
+/// Whether the record's title is the entry's and of about its length: a short title is part of many.
+fn alike(e: &Entry, w: &Work) -> bool {
+    let words = |t: &str| plain(t).split(' ').filter(|w| !w.is_empty()).count() as f64;
+    let mine = words(e.get("title"));
+    same_title(e.get("title"), &w.title) >= 0.8
+        && [&w.title, &w.main]
+            .iter()
+            .any(|t| mine.min(words(t)) >= 0.5 * mine.max(words(t)))
+}
+
+/// Whether a record a search returned is the entry's work: title, first author and year agree.
+/// Papers in parts, their abstracts and their reviews share a title: volume and page must not contradict,
+/// a title of quite another length counts only when one of them confirms it, and something besides the
+/// title must have been compared.
+fn agrees(e: &Entry, w: &Work) -> bool {
+    // A correction carries the title of the work it corrects.
+    let notice = |t: &str| {
+        re!(r"(?i)^\W*(?:corrigendum|erratum|errata|correction|addendum|retraction|retracted|comment on|reply to|author correction|publisher correction|expression of concern)\b")
+            .is_match(t)
+    };
+    let Some(confirmed) = fits(e, w) else { return false };
+    let named = (!surname(e.get("author")).is_empty() && !w.authors.is_empty())
+        || (year(e).parse::<i32>().is_ok() && !w.years.is_empty());
+    (alike(e, w) || (confirmed && same_title(e.get("title"), &w.title) >= 0.8))
+        && notice(e.get("title")) == notice(&w.title)
+        && first_author(e, w)
+        && year_near(e, w)
+        && (named || confirmed)
 }
 
 /// A record in a few words.
@@ -493,6 +524,19 @@ fn label(w: &Work) -> String {
         w.years.first().map_or("", |y| y.as_str()),
     );
     format!("{author} {year} \"{}\"", head(&w.title, 90))
+}
+
+/// A record in a few words, with where it appeared.
+fn located(w: &Work) -> String {
+    let none = String::new();
+    [
+        ("vol.", &w.volume),
+        ("p.", w.pages.first().unwrap_or(&none)),
+        ("doi", &w.doi),
+    ]
+    .iter()
+    .filter(|(_, v)| !v.is_empty())
+    .fold(label(w), |all, (name, v)| format!("{all} {name} {v}"))
 }
 
 /// Crossref's records nearest to an entry: by first author and title, and with `full` also year and venue.
@@ -536,51 +580,18 @@ fn by_title(net: &dyn Fetch, e: &Entry) -> Found {
         Ok(hits) => hits,
         Err(why) => return Found::Unchecked(why),
     };
-    let words = |t: &str| plain(t).split(' ').filter(|w| !w.is_empty()).count() as f64;
-    let mine = words(e.get("title"));
-    let titled = |w: &Work| same_title(e.get("title"), &w.title) >= 0.8;
-    // A correction carries the title of the work it corrects.
-    let notice = |t: &str| {
-        re!(r"(?i)^\W*(?:corrigendum|erratum|errata|correction|addendum|retraction|retracted|comment on|reply to|author correction|publisher correction|expression of concern)\b")
-            .is_match(t)
-    };
-    // Papers in parts, their abstracts and their reviews share a title: volume and page must not contradict,
-    // a title of quite another length counts only when one of them confirms it, and something besides the
-    // title must have been compared.
-    let same = |w: &&Work| {
-        let Some(confirmed) = fits(e, w) else { return false };
-        let alike = [&w.title, &w.main]
-            .iter()
-            .any(|t| mine.min(words(t)) >= 0.5 * mine.max(words(t)));
-        let named = (!surname(e.get("author")).is_empty() && !w.authors.is_empty())
-            || (year(e).parse::<i32>().is_ok() && !w.years.is_empty());
-        titled(w)
-            && notice(e.get("title")) == notice(&w.title)
-            && first_author(e, w)
-            && year_near(e, w)
-            && (alike || confirmed)
-            && (named || confirmed)
-    };
-    if let Some(hit) = hits.iter().filter(same).min_by_key(|w| w.kind != "journal-article") {
+    if let Some(hit) = hits
+        .iter()
+        .filter(|w| agrees(e, w))
+        .min_by_key(|w| w.kind != "journal-article")
+    {
         return Found::Work(Box::new(hit.clone()));
     }
-    let near: Vec<String> = hits
-        .iter()
-        .filter(|w| titled(w))
-        .take(2)
-        .map(|w| {
-            let place = [("vol.", &w.volume), ("p.", w.pages.first().unwrap_or(&String::new()))]
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(name, v)| format!(" {name} {v}"))
-                .collect::<String>();
-            format!("{}{place} doi {}", label(w), w.doi)
-        })
-        .collect();
+    let near: Vec<String> = hits.iter().filter(|w| alike(e, w)).take(2).map(located).collect();
     let near = if near.is_empty() {
         String::new()
     } else {
-        format!("; same title: {}", near.join("; "))
+        format!("; close in title: {}", near.join("; "))
     };
     Found::Absent(format!(
         "no DOI or arXiv id, and Crossref has no record that agrees in title, first author, year, volume and pages (books, reports and older volumes are often absent){near}"
@@ -854,6 +865,113 @@ pub fn run(root: &Path, doc: &Doc, only: &[String], titles: bool, net: &dyn Fetc
         ));
     }
     Ok((entries, report))
+}
+
+fn ads_work(d: &Value) -> Work {
+    let list = |field: &str| {
+        let items = d[field].as_array().into_iter().flatten();
+        items.filter_map(Value::as_str).map(str::to_owned)
+    };
+    let kind = s(d, "doctype");
+    let preprint = kind == "eprint" || plain(&s(d, "pub")).contains("arxiv");
+    let journal = kind == "article" && !preprint;
+    let doi = list("doi").find(|x| !x.starts_with("10.48550/")).unwrap_or_default();
+    let title = clean(&s(d, "title"));
+    Work {
+        source: "ADS",
+        published: journal.then(|| {
+            let doi = if doi.is_empty() { "none" } else { &doi };
+            format!("{} {}, doi {doi}", s(d, "pub"), s(d, "year"))
+        }),
+        doi: doi.to_lowercase(),
+        main: title.clone(),
+        title,
+        authors: list("author").collect(),
+        years: Some(s(d, "year")).filter(|y| !y.is_empty()).into_iter().collect(),
+        volume: s(d, "volume"),
+        pages: list("page").collect(),
+        kind: match (journal, preprint) {
+            (true, _) => "journal-article".into(),
+            (_, true) => "posted-content".into(),
+            _ => kind,
+        },
+        ..Work::default()
+    }
+}
+
+/// What ADS has for entries the open databases lack or know only as preprints: it holds older papers
+/// and joins a preprint to its journal version. By DOI, arXiv id, then title; an entry it lacks gets
+/// candidates by first author and year. `ask` runs one ADS query for at most that many records.
+pub fn ads(entries: &[Entry], ask: &(dyn Fn(&str, usize) -> Result<Vec<Value>> + Sync)) -> Result<Vec<String>> {
+    let one = |e: &Entry| -> Result<Vec<String>> {
+        let (key, mine, title) = (&e.key, doi(e), plain(e.get("title")));
+        // "and" and "not" are operators to ADS.
+        let words = title.split(' ').filter(|w| w.len() > 2 && !["and", "not"].contains(w));
+        let words: Vec<&str> = words.take(8).collect();
+        let year = Some(year(e)).filter(|y| y.parse::<u16>().is_ok());
+        let year = year.map(|y| format!(" year:{y}")).unwrap_or_default();
+        let mut tries = vec![];
+        if !mine.is_empty() {
+            tries.push((format!("doi:\"{mine}\""), true));
+        }
+        if let Some(id) = arxiv(e) {
+            tries.push((format!("identifier:\"arXiv:{id}\""), true));
+        } else if !words.is_empty() {
+            // The phrase query is fast; the word query (slow at ADS) only when the phrase misses.
+            tries.push((format!("title:\"{title}\""), false));
+            tries.push((format!("title:({}){year}", words.join(" ")), false));
+        }
+        let mut near = vec![];
+        for (query, identified) in tries {
+            let docs = ask(&query, 5)?;
+            let works: Vec<(String, Work)> = docs.iter().map(|d| (s(d, "bibcode"), ads_work(d))).collect();
+            if let Some((bibcode, w)) = works.iter().find(|(_, w)| identified || agrees(e, w)) {
+                let mut lines = vec![format!("in ADS: {bibcode} {}", label(w))];
+                if !mine.is_empty() && !w.doi.is_empty() && mine != w.doi && !mine.starts_with("10.48550/") {
+                    lines.push(format!("doi {mine} vs ADS {}", w.doi));
+                }
+                lines.extend(compare(e, w));
+                return Ok(lines.iter().map(|line| format!("{key}: {line}")).collect());
+            }
+            near.extend(works.into_iter().filter(|(_, w)| alike(e, w)));
+        }
+        // The title under another volume, page, year or first author; else what the first author
+        // published that year.
+        near.sort_by_key(|(_, w)| !first_author(e, w));
+        let near = unique(near.iter().map(|(bibcode, w)| format!("{bibcode} {}", located(w))));
+        if !near.is_empty() {
+            return Ok(vec![format!(
+                "{key}: no ADS record agrees in title, first author, year, volume and pages; close in title: {}",
+                near[..near.len().min(2)].join("; ")
+            )]);
+        }
+        let name = surname(e.get("author"));
+        let near = if name.is_empty() {
+            vec![]
+        } else {
+            ask(&format!("first_author:\"{name}\"{year}"), 3)?
+        };
+        let near: Vec<String> = near
+            .iter()
+            .map(|c| format!("{} \"{}\"", s(c, "bibcode"), head(&s(c, "title"), 60)))
+            .collect();
+        let near = if near.is_empty() {
+            String::new()
+        } else {
+            format!(" (same author and year: {})", near.join("; "))
+        };
+        Ok(vec![format!("{key}: not in ADS{near}")])
+    };
+    let one = &one;
+    let lines = std::thread::scope(|scope| {
+        let workers: Vec<_> = entries
+            .chunks(entries.len().div_ceil(6).max(1))
+            .map(|part| scope.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+            .collect();
+        let done = workers.into_iter().flat_map(|w| w.join().unwrap());
+        done.collect::<Result<Vec<_>>>()
+    })?;
+    Ok(lines.concat())
 }
 
 /// What OpenAlex has for a DOI: the abstract, an open full-text link, and whether it marks the work
@@ -1400,7 +1518,7 @@ mod tests {
         );
         assert!(
             text.contains("Hanel1979b: not found: no DOI or arXiv id, and Crossref has no record that agrees in title, first author, year, volume and pages")
-                && text.contains(&format!("same title: Hanel 1979 \"{title}\" doi 10.1000/abstract; Hanel 1979 \"{title}\" vol. 204 p. 972-976 doi 10.1000/voyager1")),
+                && text.contains(&format!("close in title: Hanel 1979 \"{title}\" doi 10.1000/abstract; Hanel 1979 \"{title}\" vol. 204 p. 972-976 doi 10.1000/voyager1")),
             "{text}"
         );
         assert_eq!(
@@ -1599,6 +1717,93 @@ mod tests {
         assert!(net.1.borrow().is_empty());
         // Text between < and > is kept unless it is a tag.
         assert_eq!(clean("x < 1 and <i>y</i> > 2"), "x < 1 and y > 2");
+    }
+
+    #[test]
+    fn ads_is_compared_like_the_open_databases() {
+        let entries = parse_bib(
+            "@article{Old1975, author={Old, A.}, title={Thermal inertia of the lunar surface}, journal={Moon}, year={1975}, volume={21}, pages={100--120}}\n\
+            @article{Pre2021, author={Jones, Mary}, title={Radar shapes of small asteroids}, journal={arXiv e-prints}, eprint={2101.01234}, year={2021}}\n\
+            @article{Typo2020, author={Smith, J. A.}, title={Dust trails of short-period comets}, journal={Icarus}, year={2020}, doi={10.1016/j.icarus.2020.999999}}\n\
+            @article{Part1980, author={Lee, Ann}, title={Voyager at Saturn}, journal={Science}, year={1980}, volume={212}}\n\
+            @article{Gone1999, author={Nobody, A.}, title={Winds and waves and}, year={1999}}\n",
+        );
+        let doc = |bibcode: &str, title: &str, author: &str, year: &str, journal: &str, volume: &str, dois: Value| {
+            json!({"bibcode": bibcode, "title": [title], "author": [author], "year": year, "pub": journal,
+                "volume": volume, "page": ["100"], "doctype": "article", "doi": dois})
+        };
+        let asked = std::sync::Mutex::new(vec![]);
+        let ask = |q: &str, _: usize| -> Result<Vec<Value>> {
+            asked.lock().unwrap().push(q.to_owned());
+            Ok(match q {
+                "title:\"thermal inertia of the lunar surface\"" => vec![doc(
+                    "1975Moon...12..100O",
+                    "Thermal inertia of the lunar surface",
+                    "Old, Adam",
+                    "1975",
+                    "Moon",
+                    "12",
+                    json!(["10.1007/BF00000001"]),
+                )],
+                "identifier:\"arXiv:2101.01234\"" => vec![doc(
+                    "2022AJ....163....1J",
+                    "Radar shapes of small asteroids",
+                    "Jones, Mary",
+                    "2022",
+                    "The Astronomical Journal",
+                    "163",
+                    json!(["10.48550/arXiv.2101.01234", "10.3847/1538-3881/ac0001"]),
+                )],
+                "title:\"dust trails of short period comets\"" => vec![doc(
+                    "2020Icar..340..100S",
+                    "Dust trails of short-period comets",
+                    "Smith, John A.",
+                    "2020",
+                    "Icarus",
+                    "340",
+                    json!(["10.1016/j.icarus.2020.000001"]),
+                )],
+                // The other part of a paper in two parts: the volume rules it out.
+                "title:\"voyager at saturn\"" => vec![doc(
+                    "1981Sci...215..100L",
+                    "Voyager at Saturn",
+                    "Lee, Ann",
+                    "1981",
+                    "Science",
+                    "215",
+                    json!([]),
+                )],
+                "first_author:\"nobody\" year:1999" => {
+                    vec![json!({"bibcode": "1999Icar..100....1N", "title": ["Something else"]})]
+                }
+                _ => vec![],
+            })
+        };
+        let text = ads(&entries, &ask).unwrap().join("\n");
+        for want in [
+            "Old1975: in ADS: 1975Moon...12..100O Old, Adam 1975 \"Thermal inertia of the lunar surface\"",
+            "Old1975: volume 21 vs ADS 12",
+            "Old1975: no doi in .bib; ADS has 10.1007/bf00000001",
+            "Pre2021: preprint now published: The Astronomical Journal 2022, doi 10.3847/1538-3881/ac0001",
+            "Typo2020: doi 10.1016/j.icarus.2020.999999 vs ADS 10.1016/j.icarus.2020.000001",
+            "Part1980: no ADS record agrees in title, first author, year, volume and pages; close in title: 1981Sci...215..100L Lee, Ann 1981 \"Voyager at Saturn\" vol. 215 p. 100",
+            "Gone1999: not in ADS (same author and year: 1999Icar..100....1N \"Something else\")",
+        ] {
+            assert!(text.contains(want), "{want}\n{text}");
+        }
+        assert!(
+            !text.contains("Pre2021: year") && !text.contains("Typo2020: no doi"),
+            "{text}"
+        );
+        let asked = asked.lock().unwrap();
+        // By DOI first, and a title only once the DOI misses; an arXiv id is not followed by a title query.
+        assert!(
+            asked.contains(&"doi:\"10.1016/j.icarus.2020.999999\"".to_owned()),
+            "{asked:?}"
+        );
+        assert!(!asked.iter().any(|q| q.contains("radar shapes")), "{asked:?}");
+        // Words ADS reads as operators are left out of a word query.
+        assert!(asked.contains(&"title:(winds waves) year:1999".to_owned()), "{asked:?}");
     }
 
     #[test]

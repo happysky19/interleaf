@@ -230,15 +230,8 @@ fn cite_check(_: &Session, a: &Args) -> Result<String> {
             rest.len()
         ));
         // A failing ADS must not cost the report above.
-        match cite::lookup(&rest) {
-            Ok(records) => {
-                for e in &rest {
-                    if let Some(cite::Record::Found { doc, .. }) = records.get(&e.key) {
-                        out.push(format!("{}: in ADS: {}", e.key, cite::label(doc)));
-                    }
-                }
-                out.extend(cite::check(&rest, &records));
-            }
+        match refs::ads(&rest, &cite::search) {
+            Ok(lines) => out.extend(lines),
             Err(e) => out.push(format!("ADS could not be asked: {e:#}")),
         }
     }
